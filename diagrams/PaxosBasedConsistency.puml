@@ -1,0 +1,58 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 35
+skinparam ranksep 38
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam participant {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+}
+skinparam sequence {
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+  LifeLineBorderColor #64748B
+  GroupBackgroundColor #F1F5F9
+  GroupBorderColor #475569
+}
+
+actor "Client (pfs.h)" as CLIENT
+participant "Node 0\n(Paxos Leader + OSD)" as LEADER #DCFCE7
+participant "Nodes 1..2\n(Paxos Acceptors + OSDs)" as ACCEPTORS #F0FDF4
+participant "Nodes 3..7\n(Learner OSDs)" as LEARNERS #EFF6FF
+
+' ---------------------------------------------------------
+' PHASE 1: LEADER ELECTION & LEASE (ONCE ON STARTUP/FAILOVER)
+' ---------------------------------------------------------
+group Phase 1: Leader Election & Lease (Amortized)
+  LEADER -> ACCEPTORS : 1. Prepare(ballot_n)
+  ACCEPTORS --> LEADER : 2. Promise(ballot_n, last_accepted_M_e)
+  note right of LEADER : Acquires Leader Lease (T_lease)\nNo Phase 1 needed while lease holds
+end
+
+' ---------------------------------------------------------
+' PHASE 2: CLUSTER MAP UPDATE (NODE JOIN / CRASH / GRACE)
+' ---------------------------------------------------------
+group Phase 2: Cluster Map Update (M_e -> M_e+1)
+  ACCEPTORS -> LEADER : 3. Heartbeat Alert: OSD_5 Unreachable
+  LEADER -> ACCEPTORS : 4. Accept(ballot_n, epoch e+1, M_e+1)
+  ACCEPTORS --> LEADER : 5. Accepted(epoch e+1) [Majority 2/3 Reached]
+  LEADER -> LEARNERS : 6. Commit(epoch e+1, M_e+1)
+  note over LEADER, LEARNERS : All active OSDs apply M_e+1\nand recompute local CRUSH rings
+end
+
+' ---------------------------------------------------------
+' PHASE 3: LAZY CLIENT EPOCH SYNCHRONIZATION
+' ---------------------------------------------------------
+group Phase 3: Piggybacked Client Map Sync
+  CLIENT -> LEARNERS : 7. Read/Write RPC (client_epoch = e)
+  LEARNERS --> CLIENT : 8. Reply + Piggybacked Map M_e+1
+  note left of CLIENT : Client updates local CRUSH map\nwithout polling Paxos leader
+end
+
+@enduml

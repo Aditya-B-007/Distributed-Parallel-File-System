@@ -1,0 +1,62 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 35
+skinparam ranksep 38
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam participant {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+}
+skinparam sequence {
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+  LifeLineBorderColor #64748B
+  GroupBackgroundColor #F1F5F9
+  GroupBorderColor #475569
+}
+
+actor "Caller Client" as CALLER
+participant "Metanode\n(Dir Primary OSD)" as META #EFF6FF
+participant "Active Writer(s)\n(Shared Write Token)" as WRITER #FEF9C3
+participant "Target Data OSD(s)\n(Single-Copy)" as OSD #F0FDF4
+
+' =========================================================
+' PART A: TIMESTAMP-BOUNDED STAT() (NO TOKEN REVOCATION)
+' =========================================================
+group Part A: Timestamp-Bounded stat() Collection
+  CALLER -> META : 1. stat(path, S_t) [S_t = Caller Timestamp]
+  note right of META : Keep active write tokens intact\n(Query updates with timestamp < S_t)
+  META -> WRITER : 2. Query Cached Metadata Delta (< S_t)
+  META -> OSD : 3. Query Committed Journal Metadata (< S_t)
+  WRITER --> META : 4. Local Cached (size_w, mtime_w)
+  OSD --> META : 5. Committed Journal (size_o, mtime_o)
+  META -> META : 6. Merge & Select Max (size, mtime) < S_t
+  META --> CALLER : 7. Return Bounded stat(size, mtime)
+end
+
+' =========================================================
+' PART B: SEQUENCE-SERIALIZED TRUNCATE()
+' =========================================================
+group Part B: Sequence-Serialized truncate(path, new_size)
+  CALLER -> META : 8. Request Exclusive BW Lock & Inode
+  META -> WRITER : 9. Revoke Active Tokens (CANCELING)
+  WRITER --> META : 10. Flush Pending SNs & Revoke ACK
+  META --> CALLER : 11. Grant Blocking Write (BW) Token + SN_trunc
+
+  CALLER -> OSD : 12. truncate(inode_id, new_size, SN_trunc)
+  OSD -> OSD : 13. Log truncate(SN_trunc) to Write-Ahead Journal
+  note right of OSD : • Extend: Logical zero-filled hole\n• Shrink: Deallocate trailing stripes\n  & zero partial tail page
+  OSD --> CALLER : 14. Journal Commit ACK
+
+  CALLER -> META : 15. Commit Truncated Inode (new_size, mtime, SN_trunc)
+  META -> META : 16. Update Inode & Release BW Lock
+  META --> CALLER : 17. truncate() Complete
+end
+
+@enduml

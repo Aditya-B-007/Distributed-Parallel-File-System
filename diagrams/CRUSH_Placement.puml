@@ -1,0 +1,63 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 245
+skinparam ranksep 175
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam rectangle {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+}
+skinparam package {
+  BackgroundColor #F8FAFC
+  BorderColor #64748B
+  BorderThickness 1.3
+}
+skinparam database {
+  BackgroundColor #EFF6FF
+  BorderColor #1D4ED8
+}
+skinparam component {
+  BackgroundColor #F1F5F9
+  BorderColor #334155
+}
+
+' ---------------------------------------------------------
+' TOP: CLIENT LOCAL CRUSH CALCULATION
+' ---------------------------------------------------------
+package "Client Library (Local Lookup - Zero Central Metadata Server)" as CLIENT_PKG {
+  rectangle "Cluster Map (M_e)\nActive OSDs & Weights" as MAP #FEF9C3
+  component "1. Directory CRUSH\nCRUSH(parent_dir_id, M_e)\n-> Metanode (Dir Primary OSD)" as CRUSH_DIR #E0F2FE
+  component "2. Stripe CRUSH\nCRUSH(inode_id, stripe_id, M_e)\n-> Target Data OSD (Single-Copy)" as CRUSH_DATA #E0F2FE
+}
+
+' ---------------------------------------------------------
+' BOTTOM: TARGET OSDs (METANODE VS DATA OSD)
+' ---------------------------------------------------------
+package "Storage Cluster (1-Hop Direct RPCs)" as CLUSTER {
+
+  package "Metanode (Directory Primary OSD)" as META_PKG #F0FDF4 {
+    database "Directory Object\n• Dir Metadata (mode, mtime, size)\n• Embedded File Inodes:\n  - inode_id, policy (Durable/Cache)\n  - Diverted Stripe Map {stripe -> OSD}" as DIR_OBJ
+  }
+
+  package "Target Data OSD (Primary OSD)" as DATA_PKG #EFF6FF {
+    database "Local Stripe Store\n• Single-Copy File Stripes\n• KV-Cache Block Objects" as STRIPE_OBJ
+  }
+}
+
+' ---------------------------------------------------------
+' CLEAN ORTHOGONAL CONNECTIONS
+' ---------------------------------------------------------
+MAP -down-> CRUSH_DIR
+MAP -down-> CRUSH_DATA
+
+CRUSH_DIR -down-> DIR_OBJ : "Step 1: open(path)\nFetch Embedded Inode\n+ Shared Write Token"
+DIR_OBJ -right-> CRUSH_DATA : "Step 2: Check Diverted Map\n(Use Override OSD if Present)"
+CRUSH_DATA -down-> STRIPE_OBJ : "Step 3: read() / write()\n1-Hop Direct Stripe I/O"
+
+@enduml

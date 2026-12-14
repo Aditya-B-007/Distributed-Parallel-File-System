@@ -1,0 +1,64 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 35
+skinparam ranksep 40
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam participant {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+}
+skinparam sequence {
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+  LifeLineBorderColor #64748B
+  BoxBackgroundColor #F8FAFC
+  BoxBorderColor #94A3B8
+  GroupBackgroundColor #F1F5F9
+  GroupBorderColor #475569
+}
+
+actor "Writer Client" as WC
+participant "Primary OSD\n(Overloaded)" as OSD1 #FEF2F2
+participant "Next CRUSH OSD\n(Diverted Target)" as OSD2 #F0FDF4
+participant "Metanode\n(Dir Primary OSD)" as META #EFF6FF
+actor "Later Reader" as RC
+
+' ---------------------------------------------------------
+' PHASE 1: OVERLOAD DETECTION & GRACE HINT
+' ---------------------------------------------------------
+group Phase 1: Overload Detection & GRACE Hint
+  WC -> OSD1 : 1. Create New Stripe (stripe_id)
+  note right of OSD1 : Local I/O queue > threshold\nEnters GRACE state
+  OSD1 --> WC : 2. STATUS_GRACE (ttl = T_grace)\n[Existing stripes still served normally]
+end
+
+' ---------------------------------------------------------
+' PHASE 2: DIVERTED WRITE + PIGGYBACKED METADATA UPDATE
+' ---------------------------------------------------------
+group Phase 2: Diverted Write & Piggybacked Inode Update
+  note left of WC : Cache GRACE lease (T_grace)\nPick next OSD in CRUSH list
+  WC -> OSD2 : 3. Write New Stripe + Metadata Delta
+  OSD2 -> OSD2 : 4. Journal & Commit Stripe (SN)
+  OSD2 -> META : 5. Forward Metadata Update\n{size, mtime, stripe_id -> OSD2}
+  META -> META : 6. Save Override in File Inode
+  META --> OSD2 : 7. Metadata Commit ACK
+  OSD2 --> WC : 8. Write Commit ACK
+end
+
+' ---------------------------------------------------------
+' PHASE 3: FUTURE 1-HOP READ (NO REDIRECT STUB NEEDED)
+' ---------------------------------------------------------
+group Phase 3: Subsequent 1-Hop Read
+  RC -> META : 9. open(path)
+  META --> RC : 10. File Inode (contains {stripe_id -> OSD2})
+  RC -> OSD2 : 11. 1-Hop Read (stripe_id)
+  OSD2 --> RC : 12. Stripe Data
+end
+
+@enduml

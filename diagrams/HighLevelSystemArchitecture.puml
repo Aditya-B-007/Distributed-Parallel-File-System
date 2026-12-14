@@ -1,0 +1,80 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 155
+skinparam ranksep 195
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam rectangle {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+}
+skinparam package {
+  BackgroundColor #F8FAFC
+  BorderColor #64748B
+  BorderThickness 1.3
+}
+skinparam database {
+  BackgroundColor #EFF6FF
+  BorderColor #1D4ED8
+}
+skinparam component {
+  BackgroundColor #F1F5F9
+  BorderColor #334155
+}
+
+' ---------------------------------------------------------
+' TOP: STATIC BOOTSTRAP & POSIX CLIENT LIBRARY
+' ---------------------------------------------------------
+rectangle "Static Bootstrap Config (All Participants)\nInitial Cluster Map (M_0)  |  Participant Secret Key (sk)  |  Peer Public Keys (pk)" as BOOTSTRAP #FEF9C3
+
+package "HPC Compute / Client Layer (pfs.h POSIX API)" as CLIENT_PKG {
+  rectangle "Client Library (pfs.h)\n• Local CRUSH Placement Lookup\n• Cached SeqDLM Byte-Range Tokens (PR, NBW, BW, PW)\n• Write-Back Cache + Sequence Numbers (SN)\n• GRACE Lease Cache & HMAC Request Signing" as CLIENT #E0F2FE
+}
+
+' ---------------------------------------------------------
+' MIDDLE: SYMMETRIC 8-NODE SHARED-NOTHING CLUSTER
+' ---------------------------------------------------------
+package "Shared-Nothing 8-Node Storage Cluster (Nodes 0–7, Single-Copy)" as CLUSTER {
+
+  package "Node 0 (Active OSD + Paxos Leader)" as N0 #F0FDF4 {
+    component "OSD Storage Engine\n• Stripe & Dir/Inode Store\n• SeqDLM Lock Manager\n• Write-Ahead Journal (SN)\n• GRACE Queue Monitor" as OSD0
+    component "Multi-Paxos Proposer\n• Leader Lease & Ballots\n• Map (M_e) Commit" as PAX0 #DCFCE7
+    database "Local NVMe / SSD" as DISK0
+  }
+
+  package "Nodes 1..2 (Active OSDs + Paxos Acceptors)" as N1 #F0FDF4 {
+    component "OSD Storage Engine\n• Stripe & Dir/Inode Store\n• SeqDLM Lock Manager\n• Write-Ahead Journal (SN)\n• GRACE Queue Monitor" as OSD1
+    component "Multi-Paxos Acceptor\n• Quorum Ballot Voting\n• Heartbeat Peer Monitor" as PAX1 #DCFCE7
+    database "Local NVMe / SSD" as DISK1
+  }
+
+  package "Nodes 3..7 (Active OSDs / Learners)" as N7 {
+    component "OSD Storage Engine\n• Stripe & Dir/Inode Store\n• SeqDLM Lock Manager\n• Write-Ahead Journal (SN)\n• GRACE Queue Monitor" as OSD7
+    database "Local NVMe / SSD" as DISK7
+  }
+}
+
+' ---------------------------------------------------------
+' CLEAN ORTHOGONAL CONNECTIONS
+' ---------------------------------------------------------
+BOOTSTRAP -[hidden]down-> CLIENT_PKG
+BOOTSTRAP -down-> CLIENT : "Init"
+BOOTSTRAP -down-> CLUSTER : "Init"
+
+CLIENT -down-> OSD0 : "1-Hop Data / Metadata RPC\n(HMAC + Map Epoch)"
+CLIENT -down-> OSD1 : "1-Hop Data / Metadata RPC\n(HMAC + Map Epoch)"
+CLIENT -down-> OSD7 : "1-Hop Data / Metadata RPC\n(HMAC + Map Epoch)"
+
+PAX0 <-right-> PAX1 : "Paxos Prepare / Accept\n(Quorum 2/3)"
+PAX1 -right-> OSD7 : "Committed Map M_e"
+
+OSD0 -down-> DISK0 : "Direct I/O"
+OSD1 -down-> DISK1 : "Direct I/O"
+OSD7 -down-> DISK7 : "Direct I/O"
+
+@enduml
