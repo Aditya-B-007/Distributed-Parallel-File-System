@@ -103,4 +103,13 @@ Truncate
 5) review from chat :D
 
 
+Grace period
+
+1) There is no command such as create new stripe.
+It is just a write extending the file
+2) You can skip all the write behaviour since it is a copy.
+3) Just mention what we talked about in the mensa! The diverted target chooses a different PG, said PG is written down in the journal.
+4) The exception includes now which PG
+
+
 
