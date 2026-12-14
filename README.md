@@ -82,6 +82,25 @@ The other is more nieche.
 11) To what does the commit refer to? We miss a mechanism for that :D. Think about a SN.
 12) The commit notification has the write id, althought you can argue that mtime already does this job if two writes cannot have the same.
 
+Stat
+
+1) Stat must contain the last of my metadata updates in cache!
+Otherwise we violate ABI
+2) Explicitely say that you know who the target OSDs are since you given out a per-stripe token. Just an addition that avoids confusion on how you know who they are
+3) You query also for cached on target!
+4) Mention that guarantee is on everything below that timestamp that is considered a global cutoff (IT IS AN APPROXIMATION OF COURSE)
+5) Just mention that the procedure must be done for all open files in the directory
+6) Mention definition of mtime and size of a folder
+7) Mention the alternative definition of mtime and size in the overleaf you get with another ABI extension we will provide
+
+
+Truncate
+
+1) Mention that BW is for the part you are truncating
+2) NO! You are not always revoking in cancelling! You can do that only if compatible. Otherwise you must wait for them to come back
+3) You do not need to flush anything. Just ack that you have downgraded/ given up the token.
+4) Missing journaling of truncate! IT IS ON THE METANODE!
+5) review from chat :D
 
 
 
