@@ -42,3 +42,21 @@ We map our main decisions to the class papers. **Strong abstraction and clean in
 - **Transport**: Thin internal RPC + bulk `put`/`get` interface.
   - *First*: TCP (sockets / gRPC / `asio` / `tokio`) so everything works locally and in CI.
   - *Second*: RDMA (UCX, libfabric, or Mercury) for cluster performance, testable locally with Soft-RoCE (`rdma_rxe`).
+
+
+Crush placement:
+
+1) metanode does not contain HIS directory metadata! The parent does
+By doing so, a stat can read all metadata inside in one go.
+2) Design a directory memorization layout such that you respect ABI + if possible avoid inode indirection so that you can directly return file metadata in one go
+3) There is no Durable/Cache policy, unless you want to implement two FS
+4) A Kv cache is a file as the others. No specialty
+
+High level system:
+
+Each OSD monitors peers in PG and hands in a report in the usual system!
+Say that since we have no replicas, in effect you have to check all by yourself
+Add that you consider an interaction with said OSD as a confirmation of aliveness as an acceptor/leader
+
+
+
