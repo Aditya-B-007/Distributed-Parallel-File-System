@@ -1,0 +1,52 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 35
+skinparam ranksep 38
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam participant {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+}
+skinparam sequence {
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+  LifeLineBorderColor #64748B
+  GroupBackgroundColor #F1F5F9
+  GroupBorderColor #475569
+}
+
+actor "Client (pfs.h)" as CLIENT
+participant "File Metanode\n(Only on PR Token Miss)" as META #EFF6FF
+participant "Target Data OSD\n(Single-Copy)" as OSD #F0FDF4
+
+' ---------------------------------------------------------
+' PHASE 1: LOCAL CACHE & PR TOKEN CHECK
+' ---------------------------------------------------------
+group Phase 1: Local Cache & Protective Read (PR) Token Check
+  note left of CLIENT : Compute stripe_id = offset / stripe_size\nCheck local data cache & PR token
+  alt Cache Hit & Valid PR Token
+    CLIENT -> CLIENT : 1a. Serve Bytes Directly from Local RAM Cache\n(Zero Network RPCs)
+  else Cache Miss (or Need PR Token)
+    opt PR Token Not Cached
+      CLIENT -> META : 1b. Request PR Token for Byte Range [HMAC]
+      META --> CLIENT : 1c. Grant Signed PR Token (sk_meta)
+    end
+
+    ' ---------------------------------------------------------
+    ' PHASE 2: 1-HOP CRUSH / DIVERTED PG BULK GET
+    ' ---------------------------------------------------------
+    note left of CLIENT : Resolve Target OSD locally:\nUse PG_diverted override if present,\nelse CRUSH(inode_id, stripe_id, M_e)
+    CLIENT -> OSD : 2. read(inode_id, stripe_id, offset, len,\n   signed_PR_token) [Bulk Get + HMAC]
+    OSD -> OSD : 3. Verify Signed PR Token & Map Epoch\nRead from OSD RAM Cache or Persistent Storage\n(Return zeros if reading logical truncate hole)
+    OSD --> CLIENT : 4. Return Stripe Data (+ Piggybacked M_e+1 if Stale)
+    note left of CLIENT : Store stripe in local read cache\nunder active PR token
+  end
+end
+
+@enduml

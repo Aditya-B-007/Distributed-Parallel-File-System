@@ -1,0 +1,41 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 200
+skinparam ranksep 210
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam state {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+}
+
+[*] -down-> READ_REQ : "read(inode_id, stripe_id, offset, len)\nSent to Target OSD_i"
+
+state "Read RPC Timeout / Failure" as READ_REQ #EFF6FF {
+  state "Target OSD_i Unreachable or Stale Epoch" as DETECT
+}
+
+state "Failure Classification & Recovery" as FAIL_BRANCHES #FEF9C3 {
+  state "Stale Cluster Map (M_e < M_e+1)\n• Surviving OSD piggybacks M_e+1\n• Client updates local CRUSH map\n• Retry read() on updated target" as STALE_MAP #E0F2FE
+
+  state "Transient Network Delay / OSD Reboot\n• OSD_i still UP in M_e (or reboots)\n• Client retries Bulk Get RPC\n• Succeeds once OSD_i responds" as TRANSIENT #DCFCE7
+
+  state "Permanent OSD_i Crash (Single-Copy)\n• PG peer monitor reports timeout\n• Paxos commits M_e+1 (OSD_i = DOWN)\n• Unreplicated stripe on OSD_i is lost\n• Return explicit -EIO (zero silent corruption)" as PERM_CRASH #FEE2E2
+}
+
+DETECT -down-> STALE_MAP : "Epoch Mismatch Reply"
+DETECT -down-> TRANSIENT : "Temporary Timeout / Reboot"
+DETECT -down-> PERM_CRASH : "Paxos Marks OSD_i DOWN"
+
+STALE_MAP -up-> [*] : "Retry Succeeds"
+TRANSIENT -up-> [*] : "Retry Succeeds"
+PERM_CRASH -up-> [*] : "Propagate -EIO to Application"
+
+@enduml

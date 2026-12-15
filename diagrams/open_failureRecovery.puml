@@ -1,0 +1,41 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 50
+skinparam ranksep 55
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam state {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+}
+
+[*] -down-> OPEN_REQ : "open(path, flags) Sent to\nCRUSH(parent_dir_id, M_e)"
+
+state "Open RPC Timeout / Failure" as OPEN_REQ #EFF6FF {
+  state "File Metanode (OSD_m) Unreachable or Stale Epoch" as DETECT
+}
+
+state "Failure Classification & Recovery" as FAIL_BRANCHES #FEF9C3 {
+  state "Stale Cluster Map (M_e < M_e+1)\n• Peer piggybacks updated map M_e+1\n• Client recomputes CRUSH(parent_dir_id, M_e+1)\n• Retry open() against current Metanode" as STALE_MAP #E0F2FE
+
+  state "Transient Timeout / Metanode Reboot\n• Directory object persisted on OSD_m disk\n• Client retries open(path)\n• Metanode reloads dir & issues signed tokens" as TRANSIENT #DCFCE7
+
+  state "Permanent Metanode (OSD_m) Crash\n• PG peer monitor reports timeout\n• Paxos commits M_e+1 (OSD_m = DOWN)\n• Single-copy directory object unavailable\n• Return explicit -EIO (surviving dirs unaffected)" as PERM_CRASH #FEE2E2
+}
+
+DETECT -down-> STALE_MAP : "Epoch Mismatch Reply"
+DETECT -down-> TRANSIENT : "Temporary Timeout / Reboot"
+DETECT -down-> PERM_CRASH : "Paxos Marks OSD_m DOWN"
+
+STALE_MAP -up-> [*] : "Retry Succeeds"
+TRANSIENT -up-> [*] : "Retry Succeeds"
+PERM_CRASH -up-> [*] : "Propagate -EIO to Application"
+
+@enduml
