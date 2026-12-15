@@ -27,30 +27,21 @@ participant "Diverted OSD\n(Target PG_diverted)" as OSD2 #F0FDF4
 participant "Metanode\n(Dir Primary OSD)" as META #EFF6FF
 actor "Later Reader" as RC
 
-' ---------------------------------------------------------
-' PHASE 1: OVERLOAD EXCEPTION ON EXTENDING WRITE
-' ---------------------------------------------------------
-group Phase 1: Overload Exception on write creating a stripe
+group Phase 1: Overload Exception on Write Creating a Stripe
   WC -> OSD1 : 1. write(data creating new stripe) -> Target PG_orig
   note right of OSD1 : Local I/O queue > threshold\nEnters GRACE state
   OSD1 --> WC : 2. Exception: STATUS_GRACE(ttl = T_grace, overloaded_PG = PG_orig)\n[Reads/writes to existing stripes proceed normally]
 end
 
-' ---------------------------------------------------------
-' PHASE 2: PG DIVERSION & JOURNAL RECORDING
-' ---------------------------------------------------------
 group Phase 2: Diverted PG Selection & Journal Recording
-  note left of WC : Cache GRACE lease for PG_orig\nSelect alternative PG_diverted where you are not present
-  WC -> OSD2 : 3. write(data, delta, PG_diverted) [Standard Write Flow, here differences]
-  OSD2 -> OSD2 : 4. Record PG_diverted along with others in the journal
-  OSD2 -> META : 5. Forward metadata update + {stripe -> PG_diverted}
+  note left of WC : Cache GRACE lease for PG_orig\nSelect alternative PG_diverted where OSD1 is not present
+  WC -> OSD2 : 3. write(data, delta, PG_diverted) [Standard Write Flow]
+  OSD2 -> OSD2 : 4. Record PG_diverted along with others in Journal
+  OSD2 -> META : 5. Forward Metadata Update + {stripe -> PG_diverted}
   META --> OSD2 : 6. Metadata COMMIT
-  OSD2 --> WC : 7. Write ACK / COMMIT [Only after metadata commit others can always access]
+  OSD2 --> WC : 7. Write ACK / COMMIT\n[Only after metadata commit can others always access]
 end
 
-' ---------------------------------------------------------
-' PHASE 3: SUBSEQUENT 1-HOP READ
-' ---------------------------------------------------------
 group Phase 3: Subsequent 1-Hop Read via Diverted PG
   RC -> META : 8. open(path)
   META --> RC : 9. Result includes {stripe -> PG_diverted} exception

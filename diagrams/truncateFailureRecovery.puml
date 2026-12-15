@@ -1,0 +1,40 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 105
+skinparam ranksep 100
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam state {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+}
+
+[*] -down-> TRUNC_IN_FLIGHT : "truncate(path, new_size) Started"
+
+state "Truncate Execution" as TRUNC_IN_FLIGHT #EFF6FF {
+  state "Revoking Tokens & Journaling\nTRUNCATE(new_size, mtime, mu_i)" as STEP1
+  state "Waiting for All Involved OSD COMMITs" as STEP2
+}
+
+state "Failure & Recovery Paths" as FAIL_PATHS #FEF9C3 {
+  state "Client or OSD Timeout Before All COMMITs\n• Operation fails (-EIO / -ETIMEDOUT)\n• Client must resend truncate()" as OP_FAIL #FEE2E2
+
+  state "Metanode Crash & Reboot\n• Inspect Metanode journal\n• If TRUNCATE entry present: replay\n  truncate(new_size, mtime, mu_i) to OSDs\n• If unjournaled: op lost, client resends" as META_REC #DCFCE7
+}
+
+STEP1 -down-> STEP2 : "Journaled on Metanode"
+STEP1 -down-> OP_FAIL : "Crash Before Journal / OSD Timeout"
+STEP2 -down-> OP_FAIL : "Involved OSD Unreachable"
+STEP2 -down-> META_REC : "Metanode Reboots"
+
+OP_FAIL -up-> [*] : "Client Resends truncate()"
+META_REC -up-> [*] : "All OSDs Commit -> Release BW & Clear Journal"
+
+@enduml

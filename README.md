@@ -4,21 +4,38 @@ A user-space, POSIX-compliant parallel file system built for HPC clusters (deplo
 
 ---
 
+## Diagram Index (`diagrams/`)
+
+Each core operation in this document pairs a normal execution flow with its corresponding failure-recovery model:
+
+| Subsystem / Operation | Normal Flow Diagram | Failure & Recovery Diagram |
+| :--- | :--- | :--- |
+| **System Architecture** | `HighLevelSystemArchitecture.puml` | `PaxosBasedConsistency.puml` |
+| **CRUSH & Metadata Layout** | `CRUSH_Placement.puml` | — |
+| **File Open & Tokens** | `OpenAndTokenAcquisition.puml` | — |
+| **Buffered Write & Journal** | `WriteAndJournalCommit.puml` | `WriteFailureRecovery.puml` |
+| **`stat()` Metadata Query** | `Stat.puml` | *(Handled inline in `Stat.puml`)* |
+| **`truncate()` Serialization** | `Truncate.puml` | `TruncateFailureRecovery.puml` |
+| **Namespace & Lifecycle Ops** | `DirectoryAndLifecycleOps.puml` | *(Handled inline in `DirectoryAndLifecycleOps.puml`)* |
+| **Hotspot Load Balancing** | `GRACE_Period_and_LoadBalancing.puml` | — |
+
+---
+
 ## 1. Symmetric Cluster Architecture
 
 Our architecture is a **symmetric, shared-nothing 8-node cluster** (`Nodes 0–7`) with no dedicated central metadata or monitor servers.
 
 ### One Daemon, Two Tasks (OSD and Metanode)
-Every server (`Nodes 0–7`) runs the exact same storage daemon (Open to negotations if you want two) over its local disk and wears two roles depending on what is being accessed:
+Every server (`Nodes 0–7`) runs the exact same storage daemon over its local disk (open to splitting into two separate daemons if desired) and performs two roles depending on what is being accessed:
 - **Data OSD (Object Storage Daemon)**: When a server stores or serves raw **file data chunks (stripes)**, it acts as a Target Data OSD.
-- **Metanode**: When that *same* server stores or serves a **directory object** (filenames, file metadata, and lock tokens), it acts as the Metanode for that directory.
+- **Metanode**: When that *same* server stores or serves a **directory object** (filenames, embedded file metadata, and lock tokens), it acts as the Metanode for that directory.
 
 ### Co-Located vs. External Clients
 - **Cluster Nodes (`Nodes 0–7`)**: Each node runs both user applications (linked against `libpfs.so` / `pfs.h`) and the background storage daemon. A node can serve data to itself locally as well as to the other 7 nodes over the network.
 - **External Clients**: A 9th machine (such as a login or visualization node) can also link `libpfs.so` and access the cluster with weight `0` in the Cluster Map—meaning it reads and writes across `Nodes 0–7` without storing any stripes itself.
 
 ### What the Client Library (`libpfs.so` / `pfs.h`) Does
-Applications call standard POSIX functions (`open`, `read`, `write`, `stat`, `truncate`), and `libpfs.so` translates them into network operations using four local components:
+Applications call standard POSIX functions (`open`, `read`, `write`, `stat`, `truncate`, `mkdir`, `unlink`, etc.), and `libpfs.so` translates them into network operations using four local components:
 1. **Local CRUSH Placement Lookup**: Computes which server holds a directory or file stripe using local math—eliminating central lookup queries.
 2. **Signed Token Cache**: Stores cryptographic permission tokens (`PR`, `NBW`, `BW`, `PW`) granted by the Metanode so repeated operations do not require extra lock round-trips.
 3. **Write-Back Cache & `client_write_id`**: Buffers outgoing writes in client RAM tagged with a local monotonic counter (`client_write_id = 1, 2, 3...`) until the target OSD confirms disk persistence.
@@ -48,53 +65,79 @@ Instead of maintaining a central location table, every participant holds the sam
 
 ---
 
-## 3. Core File Operations
+## 3. Core File & Namespace Operations
 
-### A. `open()` & Signed Per-Stripe Tokens
+### A. `open()` & Signed Per-Stripe Tokens (`OpenAndTokenAcquisition.puml`)
 1. The client computes `CRUSH(parent_dir_id, M_e)` locally and sends `open(path)` to the **File Metanode**.
 2. The Metanode verifies permissions, reads the directly embedded file metadata, and issues **cryptographically signed per-stripe write tokens** (`sk_meta`).
-3. Target Data OSDs can later verify these signed tokens locally without contacting the Metanode on every write.
+3. Target Data OSDs verify these signed tokens locally without contacting the Metanode on every write, and the client knows which OSD owns each stripe directly from its per-stripe tokens.
 
-### B. `write()` & Two-Stage Journal Commit
+### B. `write()` & Two-Stage Journal Commit (`WriteAndJournalCommit.puml`)
 1. **Buffered Write & Delegation**: The client buffers the write in local RAM with a local `client_write_id`, attaches the metadata delta (`size`, `mtime`), and signs a **delegation capability** (`sk_cli`) authorizing the Target Data OSD to commit metadata updates on its behalf.
-2. **Cache Update, Journal Append & Write ACK**: The Target Data OSD verifies the signed token and delegation, updates both data and metadata in its RAM cache, appends `(client_write_id, client_id, mtime, size)` to its local write-ahead journal, and immediately sends a **Write ACK** back to the client (ensuring immediate read visibility in the OSD cache).
-3. **Disk Flush & Early Client Buffer Release**: Once the OSD flushes the data to persistent storage, the data is on disk and the metadata delta is safely in the journal. The OSD immediately sends **`COMMIT(client_write_id)`** to the client, allowing the client to delete the write from its local RAM buffer.
+2. **Cache Update, Journal Append & Write ACK**: The Target Data OSD verifies the signed token and delegation, updates both data and metadata in its RAM cache, appends `(client_write_id, client_id, mtime, size)` to its local write-ahead journal, and immediately sends a **Write ACK** back to the client.
+   - *Guarantees*: Ensures immediate read visibility in the OSD cache and—absent a client crash—correct write ordering. Because the metadata delta is now journaled on the Target OSD, the client may already discard its local copy of the metadata delta.
+3. **Disk Flush & Early Client Buffer Release**: Once the OSD flushes the data to persistent storage, the data is on disk and the metadata delta is safely in the journal. The OSD immediately sends **`COMMIT(client_write_id)`** to the client, allowing the client to delete the raw data buffer from its local RAM.
 4. **Metanode Commit & Journal Cleanup**: The OSD forwards `(size, mtime)` along with the signed token and delegation to the Metanode (no sequence number is needed; the Metanode simply retains `max(size, mtime)`). Once the Metanode replies with **`Metadata COMMIT`**, the OSD deletes the entry from its journal.
 
-### C. Timestamp-Bounded `stat(path, S_t)`
+### C. Timestamp-Bounded `stat(path, S_t)` (`Stat.puml`)
 Because active writers and OSDs buffer metadata updates in RAM before committing to the Metanode:
 1. **Local Cache First**: The caller checks its own local client cache first so it always observes its own latest writes (ABI compliance).
-2. **Bounded Query ($< S_t$)**: The Metanode queries active writers and target OSDs (identified via the per-stripe tokens it issued) for cached and journaled metadata older than the caller's timestamp cutoff $S_t$ (an approximate global cutoff), merging the maximum `(size, mtime)` **without revoking active write tokens**.
-3. **Directory `stat()` Semantics**: Across all open files in a directory, standard POSIX `stat()` returns `size = 0` and `mtime = creation_time`, whereas our custom ABI extension returns `size = sum(child_file_sizes)` and `mtime = max(dir_creation, child_updates)`.
+2. **Bounded Query ($< S_t$)**: For all open files in the target directory, the Metanode identifies target OSDs via issued per-stripe tokens and queries both active writers (for cached updates $< S_t$) and target OSDs (for cached and journaled metadata $< S_t$), using $S_t$ as an approximate global cutoff.
+3. **Merge & Directory Semantics**: Active write tokens remain intact. Standard POSIX `stat()` returns `size = 0` and `mtime = creation_time` for directories, whereas our custom ABI extension returns `size = sum(child_file_sizes)` and `mtime = max(dir_creation, child_updates)`.
+4. **Failure Rule**: If any queried writer or target OSD is unreachable or times out, `stat()` returns an error (`-EIO` / `-ETIMEDOUT`) because the $< S_t$ cutoff cannot be verified across all participants.
 
-### D. Range-Scoped `truncate(path, new_size)`
-1. **Range Lock**: The caller requests an exclusive **Blocking Write (`BW`)** lock scoped strictly to the byte range being extended or shrunk.
-2. **Lightweight Revocation (`CANCELING`)**: Compatible locks remain untouched. Incompatible holders receive `CANCELING` and simply downgrade or release their token and reply `ACK` **without flushing RAM buffers** (uncommitted client buffers have not yet been written to the file system, and revoking the token blocks any subsequent writes to that range).
-3. **Metanode Journaling**: The Metanode logs the `truncate` operation in its **own Metanode journal**, instructs target OSDs to deallocate trailing stripes (or zero-fill partial tail pages / extended holes), updates the embedded file metadata, and releases the `BW` lock.
+### D. Sequence-Serialized `truncate(path, new_size)` (`Truncate.puml`)
+1. **Identify OSDs & Revoke Conflicting Tokens**: The Metanode identifies all OSDs involved in the file via issued locks, tracks per-OSD sequence numbers ($\mu_i$), and revokes conflicting tokens (`Read`, `PW`, and conflicting `Write` tokens via `CANCELING`).
+   - *Special `BW`-to-write-holes lock*: Non-revocable once granted (at most downgradable to `NBW`), controlled directly by the Metanode as token issuer. Conflicting holders release/downgrade and reply `ACK` **without flushing RAM buffers**.
+2. **Metanode Journaling**: The Metanode appends `TRUNCATE(new_size, mtime, \mu_i)` to its own journal before dispatching execution RPCs.
+3. **Target OSD Execution (`EXTEND` vs. `SHRINK`)**:
+   - **Extend (`new_size > old_size`)**: If a higher-SN write already exists on the affected page, the OSD writes zeros to the remaining part of that page; otherwise, it leaves a logical hole (zero-filled on read).
+   - **Shrink (`new_size < old_size`)**: If a higher-SN write exists, the OSD writes zeros to the remaining part of the affected page; otherwise, trailing stripes become holes, except on the final page where `EOF` is set and trailing bytes are zeroed.
+4. **All-OSD Commit Barrier**: The Metanode waits for `COMMIT` from **all involved OSDs** before releasing the special `BW` locks, clearing its journal entry, and returning `truncate() COMMIT` to the client (Metanode journaling alone is insufficient if the Metanode crashes before all OSDs apply the change).
+
+### E. Namespace & Lifecycle Operations (`DirectoryAndLifecycleOps.puml`)
+- **`mkdir(path)` / `rmdir(path)`**: Sent directly to the parent/target Metanode to create or remove a directory object. Fails with `-ETIMEDOUT` / `-EIO` if the Metanode is down or times out (client retries).
+- **`unlink(path)`**: **Committed immediately** on the Metanode to prevent namespace/data inconsistency, followed by stripe deallocation on target Data OSDs. Fails if the Metanode is unreachable before commit (client retries).
+- **`pfs_opendir(dir_path)`**: Fetches the **entire directory snapshot** in one RPC into client RAM. Fails if a timeout occurs before response arrival or if the Metanode is down (client retries).
+- **`pfs_readdir(dir)`**: Operates **100% locally in client RAM** by advancing a cursor to the next directory entry—once `pfs_opendir()` succeeds, `pfs_readdir()` cannot fail over the network.
+- **`pfs_sync(fd)`**: Flushes any remaining dirty client write buffers to Target OSDs and waits for `COMMIT(client_write_id)`.
+- **`pfs_close(fd / dir)`**: Frees cached read/directory buffers and releases local state in client memory (local cleanup—does not fail).
 
 ---
 
-## 4. Load Balancing via `GRACE` Period
+## 4. Load Balancing via `GRACE` Period (`GRACE_Period_and_LoadBalancing.puml`)
 
 To absorb hotspots without background data migration:
-1. **Overload Hint**: When a write **extends a file** into a new stripe on an overloaded OSD (`PG_orig`), the OSD rejects the new allocation with **`STATUS_GRACE(ttl = T_grace, overloaded_PG = PG_orig)`** while continuing to serve existing stripes normally.
-2. **PG Diversion**: The client caches the `GRACE` lease, redirects the extending write to an alternative Placement Group (`PG_diverted`), and records `PG_diverted` in the OSD journal and Metanode file metadata.
-3. **1-Hop Reads**: Subsequent readers receive `{stripe -> PG_diverted}` in the file metadata on `open()` and read directly from `PG_diverted` in 1 hop.
+1. **Overload Exception on Stripe Creation**: When a write creates a new stripe (extending a file) on an overloaded OSD (`PG_orig`), the OSD rejects the allocation with **`STATUS_GRACE(ttl = T_grace, overloaded_PG = PG_orig)`** while continuing to serve existing stripes normally.
+2. **PG Diversion & Journal Recording**: The client caches the `GRACE` lease for `PG_orig`, selects an alternative Placement Group (`PG_diverted`) where the overloaded OSD is not present, and sends the write there. The diverted OSD records `PG_diverted` in its journal alongside the write metadata and forwards `{stripe -> PG_diverted}` to the Metanode.
+3. **Commit Ordering & 1-Hop Reads**: The diverted OSD returns `Write ACK / COMMIT` to the client **only after `Metadata COMMIT`** from the Metanode, ensuring any subsequent reader opening the file sees `{stripe -> PG_diverted}` and reads directly from `PG_diverted` in 1 hop.
 
 ---
 
-## 5. Multi-Paxos Consistency & Failure Recovery
+## 5. Multi-Paxos Consistency & Per-Operation Failure Recovery
 
-### PG Peer Monitoring & Multi-Paxos (`Nodes 0–2`)
-- **Self-Monitoring Without Replicas**: Because stripes are single-copy, each OSD monitors the liveness of peers within its own Placement Groups (treating any normal RPC interaction as proof of aliveness).
-- **Leader-Based Multi-Paxos**: `Node 0` serves as the **Paxos Leader** (holding a time lease so cluster map updates commit in 1 round-trip) and `Nodes 1–2` act as **Acceptors** (`2/3` majority), while `Nodes 3–7` act as **Learners**.
-- **Coordinator Failover**: If `Node 0` crashes, its leader lease expires; `Node 1` runs Paxos Phase 1 (`Prepare` / `Promise`) to recover the latest accepted map $M_e$, becomes the new Leader, and commits $M_{e+1}$ marking `Node 0` as `DOWN`.
-- **Lazy Client Synchronization**: Clients do not poll Paxos; whenever a client talks to any OSD, outdated map epochs are updated lazily via piggybacked $M_{e+1}$ replies.
+### PG Peer Monitoring & Multi-Paxos (`PaxosBasedConsistency.puml`)
+- **Self-Monitoring Without Replicas**: Because stripes are single-copy, each OSD monitors peers within its own Placement Groups (treating any normal RPC interaction as proof of aliveness).
+- **Leader-Based Multi-Paxos (`Nodes 0–2`)**: `Node 0` acts as Paxos Leader (holding a time lease so cluster map updates commit in 1 round-trip) and `Nodes 1–2` act as Acceptors (`2/3` majority), while `Nodes 3–7` act as Learners.
+- **Coordinator Failover**: If `Node 0` crashes, its lease expires; `Node 1` runs Paxos Phase 1 (`Prepare` / `Promise`) to recover the latest accepted map $M_e$, becomes the new Leader, and commits $M_{e+1}$ marking `Node 0` as `DOWN`.
+- **Lazy Client Synchronization**: Clients do not poll Paxos; outdated map epochs are updated lazily via piggybacked $M_{e+1}$ replies on normal RPCs.
+- **Scope Boundary**: Multiple simultaneous PG failures are outside the tested fault model (in a single-copy design without replicas, concurrent multi-PG outages leave affected stripes unrecoverable until nodes return).
 
-### Single-Copy Crash Semantics
-- **OSD Crash**: Paxos commits $M_{e+1}$ marking `OSD_i` as `DOWN`. Reads or writes targeting unreplicated stripes lost on `OSD_i` return an explicit **`-EIO`** error (preventing silent data corruption), while all other `PGs` across surviving nodes continue operating normally.
-- **Client Crash Mid-Write**: Held SeqDLM tokens expire and are reclaimed. Writes already logged in an OSD's journal are preserved and reconciled via `(client_id, client_write_id)`, while unflushed writes still sitting solely in the crashed client's RAM are discarded.
+### Per-Operation Failure Recovery Models
 
+1. **Write Failure & OSD Reboot Recovery (`WriteFailureRecovery.puml`)**:
+   - **Permanent OSD Crash (No Reboot)**: Paxos commits $M_{e+1}$ marking `OSD_i` as `DOWN`. Reads/writes targeting unreplicated stripes lost on `OSD_i` return an explicit **`-EIO`** (zero silent corruption), while surviving `PGs` continue on $M_{e+1}$.
+   - **OSD Crash Mid-Write & Reboot (Sequential Journal Recovery)**: Upon reboot, the OSD inspects each journal entry sequentially via `(client_id, client_write_id)`:
+     - *Unjournaled write*: No journal entry exists and no ACK was sent to the client $\rightarrow$ **FAILURE** (write is lost; client must retry).
+     - *Journaled write*: The OSD requests write-back data from the client for each entry independently:
+       - **Client responds**: OSD receives write-back data, flushes to disk, and asynchronously updates metadata $\rightarrow$ **SUCCESS** (data and metadata consistent).
+       - **Client does not respond (timeout)**: If data was already flushed before the crash, async metadata update completes (**SUCCESS**); if data was not flushed, metadata is adjusted only (**BEST EFFORT**—metadata adjusted, data not recovered).
+
+2. **Truncate Failure & Recovery (`TruncateFailureRecovery.puml`)**:
+   - **Client or OSD Timeout Before All COMMITs**: The operation fails (`-EIO` / `-ETIMEDOUT`) and the client must resend `truncate()`.
+   - **Metanode Crash & Reboot**: On reboot, the Metanode inspects its journal. If the `TRUNCATE(new_size, mtime, \mu_i)` entry is present, it replays the truncate across all involved OSDs until all commit; if unjournaled, the operation was lost and the client resends.
+
+---
 
 ## 6. Architectural Deep-Dive & Textbook Q&A
 
@@ -113,12 +156,12 @@ In a small-to-medium HPC allocation (such as an 8-node cluster), dedicating 2 or
 "Metanode" and "Data OSD" are **logical roles**, not separate physical machines. Inside each node's storage daemon, objects are partitioned into two clean namespaces:
 - **Directory Objects** (keyed by `dir_id`): Store directory entries and embedded child file metadata. When serving these, the node acts as a **Metanode**.
 - **Data Stripe Objects** (keyed by `(inode_id, stripe_id)`): Store raw byte ranges of files. When serving these, the node acts as a **Target Data OSD**.
-Because directory IDs and stripe object IDs are distinct keys in the local storage engine, a single node effortlessly serves metadata for `/exp/run1/` while simultaneously serving raw data stripes for `/exp/run2/output.bin`.
+Because directory IDs and stripe object IDs are distinct keys in the local storage engine, a single node serves metadata for `/exp/run1/` while simultaneously serving raw data stripes for `/exp/run2/output.bin`.
 
 #### Q3: Why build a two-tier transport layer (TCP + RDMA) instead of using raw sockets everywhere?
-HPC file systems face a tension between **portability/debuggability** and **cluster throughput**:
-- **Tier 1 — TCP (Sockets / gRPC / Asio / Tokio)**: Works on any developer laptop, Docker container, or CI pipeline without specialized NIC hardware, making protocol verification and fault-injection testing straightforward.
-- **Tier 2 — RDMA (UCX / libfabric / Mercury)**: Bypasses the OS kernel and avoids CPU memory copies during bulk stripe transfers (`Put`/`Get`) on InfiniBand or RoCE clusters. Using **Soft-RoCE (`rdma_rxe`)**, developers can even test RDMA code paths locally over standard Ethernet.
+HPC file systems balance **portability/debuggability** against **cluster throughput**:
+- **Tier 1 — TCP (Sockets / gRPC / Asio / Tokio)**: Works on any developer laptop, container, or CI pipeline without specialized NIC hardware, making protocol verification and fault-injection testing straightforward.
+- **Tier 2 — RDMA (UCX / libfabric / Mercury)**: Bypasses the OS kernel and avoids CPU memory copies during bulk stripe transfers (`Put`/`Get`) on InfiniBand or RoCE clusters. Using **Soft-RoCE (`rdma_rxe`)**, developers can also test RDMA code paths locally over standard Ethernet.
 
 #### Q4: How does an external client interact with the cluster if it is not one of the 8 nodes?
 An external machine (e.g., a login or post-processing node) links against `libpfs.so` and loads the same static bootstrap configuration (`M_0`, peer public keys `pk`, and its own secret key `sk_ext`), but is assigned **storage weight `0`** in the Cluster Map:
@@ -130,7 +173,7 @@ An external machine (e.g., a login or post-processing node) links against `libpf
 ### 6.2 Striping, CRUSH Placement & Metadata Layout
 
 #### Q5: Why does CRUSH beat simple `hash(object_id) mod N` placement?
-If you use `hash(oid) mod 8` and `Node 5` crashes (`N` changes from `8` to `7`), `hash(oid) mod 7` changes the destination of **almost every stripe in the entire cluster** (~87.5% of objects), forcing massive data movement.
+If you use `hash(oid) mod 8` and `Node 5` crashes (`N` changes from `8` to `7`), `hash(oid) mod 7` changes the destination of roughly 87.5% of objects across the cluster, forcing massive remapping.
 **CRUSH** maps objects to **Placement Groups (`PGs`)**, and maps `PGs` to OSDs using pseudo-random weighted selection:
 - When 1 of 8 nodes fails, only the `PGs` assigned to that specific node (~1/8th = 12.5% of the cluster) are affected; the other 7 nodes keep their existing stripes untouched without remapping.
 
@@ -145,58 +188,65 @@ Consider running `ls -l /project/data` or `stat("/project/data")`:
 
 #### Q7: Why are there *two* confirmations on a write (`Write ACK` and `COMMIT`)?
 Separating `Write ACK` from `COMMIT` balances **low latency** with **safe client memory reclamation**:
-1. **`Write ACK` (Fast Visibility)**: Sent immediately after the Target OSD verifies the signed token/delegation, updates its RAM cache, and appends the metadata delta to its journal. The application unblocks immediately, and any concurrent reader querying that OSD already sees the updated bytes in cache.
-2. **`COMMIT(client_write_id)` (Safe Buffer Eviction)**: Sent once the OSD finishes flushing the data payload to persistent disk. Until this arrives, the client keeps the data in its local write-back RAM cache so it can retransmit if the OSD crashes before flushing. Once `COMMIT(client_write_id)` arrives, the data is durable on disk and the client safely deletes its local copy.
+1. **`Write ACK` (Fast Visibility & Metadata Release)**: Sent immediately after the Target OSD verifies the signed token/delegation, updates its RAM cache, and appends `(client_write_id, client_id, mtime, size)` to its journal. The application unblocks immediately, concurrent readers querying that OSD see the updated bytes in cache, and the client can already free its local metadata delta.
+2. **`COMMIT(client_write_id)` (Safe Data Buffer Eviction)**: Sent once the OSD finishes flushing the data payload to persistent disk. Until this arrives, the client keeps the raw data in its local write-back RAM cache so it can re-send the data if the OSD crashes and reboots before flushing. Once `COMMIT(client_write_id)` arrives, the data is durable on disk and the client deletes its local buffer.
 
 #### Q8: Why does the client need a "delegation signature" on writes?
 When a client opens a file, the Metanode issues a **signed per-stripe token** authorizing *that client* to write to the file. However, during a write, the **Target Data OSD**—not the client—forwards `(size, mtime)` to the Metanode:
 - Without delegation, a compromised or buggy OSD could arbitrarily alter a file's `size` or `mtime` at the Metanode.
-- By attaching a lightweight client-signed capability (`delegation_sig = Sign_sk_cli(client_write_id, inode_id, osd_id, signed_token)`), the Target OSD proves to the Metanode: *"Client X explicitly authorized me to commit this metadata update on its behalf."*
+- By attaching a lightweight client-signed capability (`delegation_sig = Sign_sk_cli(client_write_id, inode_id, osd_id, signed_token)`), the Target OSD proves to the Metanode that the client explicitly authorized it to commit that metadata update.
 
 #### Q9: Why does the Metanode not need `client_write_id` when committing metadata?
 `client_write_id` is a per-client recovery counter used solely between a client and a Data OSD to track which buffered writes can be evicted or must be replayed after a crash. At the Metanode, file `size` and `mtime` are monotonically non-decreasing under standard appends/updates—so the Metanode simply applies `max(current_size, new_size)` and `max(current_mtime, new_mtime)`.
 
 #### Q10: Why can the OSD delete its journal entry as soon as the Metanode replies `Metadata COMMIT`?
-The OSD's write-ahead journal only exists to bridge the **crash window** between:
-1. Flushing the data stripe to the OSD's local disk, and
-2. Updating the file's `size` and `mtime` at the Metanode.
-Once the Metanode confirms `Metadata COMMIT`, both the data (on the OSD's disk) and the metadata (on the Metanode) are durably persisted. The journal record has fulfilled its purpose and is immediately garbage-collected.
+The OSD's write-ahead journal bridges the crash window between flushing the data stripe to the OSD's local disk and updating the file's `size` and `mtime` at the Metanode. Once the Metanode confirms `Metadata COMMIT`, both the data (on the OSD's disk) and the metadata (on the Metanode) are durably persisted, so the journal record is immediately garbage-collected.
 
 ---
 
-### 6.4 Concurrency Control, `stat()`, and `truncate()`
+### 6.4 Concurrency Control, `stat()`, `truncate()`, and Namespace Ops
 
-#### Q11: What are the four SeqDLM token modes (`PR`, `NBW`, `BW`, `PW`) and how do they interact?
-SeqDLM manages byte-range locks so multiple clients can access non-overlapping (or compatible) regions of a file concurrently:
+#### Q11: What are the four SeqDLM token modes (`PR`, `NBW`, `BW`, `PW`) and their exact compatibility rules?
+From **SeqDLM (Section III-C, Table II)**, SeqDLM refines traditional locks into four modes ordered from least to most restrictive (`PR` / `NBW` $\rightarrow$ `BW` $\rightarrow$ `PW`):
 
-| Token Mode | Full Name | Purpose | Compatible With |
+| Token Mode | Full Name | Allowed Access & Purpose | Compatible With (Granted Lock State) |
 | :--- | :--- | :--- | :--- |
-| **`PR`** | Protected Read | Allows cached client reads on a byte range. | `PR`, `NBW` |
-| **`NBW`** | Non-Blocking Write | Allows concurrent shared writes (updates merged via `mtime`/`size`). | `PR`, `NBW` |
-| **`BW`** | Blocking Write | Exclusive write access to a byte range (used by `truncate()`). | None (Exclusive) |
-| **`PW`** | Protected Write | Exclusive write access that still permits concurrent `PR` readers. | `PR` |
+| **`PR`** | Protective Read | Read-only access for concurrent readers (standard shared read lock). | **`PR`** only (`N` with `NBW`, `BW`, `PW`). |
+| **`NBW`** | Non-Blocking Write | Write-only access (cannot read); relaxes blocking to allow early grant/revocation under high contention. | **`NBW` in `CANCELING` state only** (`N/Y` with `NBW`; `N` with `PR`, `BW`, `PW`). |
+| **`BW`** | Blocking Write | Write-only access (cannot read) that preserves blocking across multiple resources (e.g., multi-stripe writes / `truncate()`). | **`NBW` in `CANCELING` state only** (`N/Y` with `NBW`; `N` with `PR`, `BW`, `PW`). |
+| **`PW`** | Protective Write | Read + write access (most restrictive); used for atomic read-update operations (e.g., appends, partial-page writes). | **None** (`N` with all modes in both `GRANTED` and `CANCELING` states). |
 
-#### Q12: Why does `stat()` use an approximate timestamp cutoff $S_t$ instead of locking the whole file?
-In HPC workloads where hundreds of processes write to shared files simultaneously, revoking every writer's token just to run `stat()` or `ls -l` would stall the entire job. Instead:
-- The caller attaches its local timestamp $S_t$ as an **approximate global cutoff**.
-- The Metanode queries active writers (for cached updates $< S_t$) and target OSDs (for cached/journaled updates $< S_t$), merging them with the caller's own local cache.
-- Active writers keep their `NBW` tokens uninterrupted, trading strict instantaneous global linearizability for stall-free metadata queries.
+**Full Lock Compatibility Matrix (LCM):**
+*(Rows = incoming lock request; Columns = existing granted lock. `Y` = compatible; `N` = incompatible; `N/Y` = incompatible while granted lock is `GRANTED`, compatible once it enters `CANCELING`)*
 
-#### Q13: Why doesn't `truncate()` force other writers to flush their RAM caches during `CANCELING`?
-1. **Unflushed client data is not yet committed**: Bytes still sitting exclusively inside Writer B's local client RAM have never been acknowledged by an OSD and are not yet part of the file's visible state.
-2. **Token revocation blocks future stragglers**: When Writer B downgrades/releases its token on `CANCELING`, any subsequent attempt by Writer B to flush stale buffered writes to that truncated range is rejected by the OSD due to an invalid/revoked token.
-3. **Metanode journaling ensures atomicity**: By logging `truncate` in the **Metanode's own journal** before instructing OSDs to delete trailing stripes or zero-fill partial tail pages, a crash mid-truncate can be cleanly replayed to completion upon recovery.
+| Request \ Granted | `PR` | `NBW` | `BW` | `PW` |
+| :--- | :---: | :---: | :---: | :---: |
+| **`PR`** | `Y` | `N` | `N` | `N` |
+| **`NBW`** | `N` | `N/Y` | `N` | `N` |
+| **`BW`** | `N` | `N/Y` | `N` | `N` |
+| **`PW`** | `N` | `N` | `N` | `N` |
+
+#### Q12: Why does `stat()` use an approximate timestamp cutoff $S_t$, and why does it fail if one OSD times out?
+In HPC workloads where hundreds of processes write to shared files simultaneously, revoking every writer's token just to run `stat()` or `ls -l` would stall the job:
+- The caller attaches its local timestamp $S_t$ as an **approximate global cutoff**, and the Metanode queries active writers and target OSDs for cached/journaled updates $< S_t$ while leaving `NBW` tokens intact.
+- However, if any queried writer or OSD fails to respond, the Metanode cannot know whether that node holds a larger `size` or `mtime` prior to $S_t$—so `stat()` returns an explicit failure (`-EIO` / `-ETIMEDOUT`) rather than silently returning stale metadata.
+
+#### Q13: Why doesn't `truncate()` force other writers to flush their RAM caches during `CANCELING`, and why must it wait for all OSDs?
+1. **No flush on `CANCELING`**: Unflushed bytes sitting solely in a client's RAM have not been acknowledged by an OSD yet, and revoking the token immediately blocks any late flush attempts to that byte range.
+2. **Per-OSD sequence numbers ($\mu_i$) & holes**: Tracking $\mu_i$ lets each OSD distinguish whether a higher-SN write already landed on a truncated page (in which case only the remaining tail of that page is zeroed) versus an untouched range (which becomes a zero-filled hole or trailing `EOF` page).
+3. **Why wait for all OSDs before returning `COMMIT`**: Logging `TRUNCATE` in the Metanode's journal allows crash recovery if the Metanode reboots mid-operation, *provided* the client has not yet been told `truncate()` finished. Waiting for every involved OSD to confirm durable execution guarantees the client only receives `truncate() COMMIT` once the effect is applied everywhere.
+
+#### Q14: Why does `pfs_opendir()` fetch the entire directory at once while `unlink()` commits immediately?
+- **`pfs_opendir()` + `pfs_readdir()`**: Fetching the full directory snapshot in a single RPC eliminates per-entry network round-trips during directory scans (`ls`, `find`). Once cached in client RAM, `pfs_readdir()` merely advances a local pointer and cannot fail over the network; `pfs_close()` simply frees that buffer.
+- **`unlink()`**: Removing a directory entry is a destructive namespace mutation—committing it immediately on the Metanode prevents a crash from resurrecting a deleted filename or leaving orphaned references.
 
 ---
 
 ### 6.5 Load Balancing (`GRACE`) & Hotspots
 
-#### Q14: Why does `GRACE` only divert *file-extending* writes and not reads/writes to existing stripes?
-- **Existing stripes** already live on a specific OSD's local disk; diverting a write for stripe #2 to another OSD would create two conflicting versions of stripe #2 on two different servers.
-- **File-extending writes** allocate brand-new stripes that do not exist anywhere yet. Diverting a brand-new stripe to `PG_diverted` avoids overloading the busy OSD while avoiding any background data migration or split-stripe state.
-
-#### Q15: How does a later reader find a `GRACE`-diverted stripe without paying an extra network hop?
-During the diverted write, the client/OSD attaches `{stripe_id -> PG_diverted}` to the metadata update committed at the Metanode. When any future reader calls `open()`, the Metanode returns the file's embedded metadata containing that override map—so the reader computes `CRUSH(PG_diverted, M_e)` locally and jumps directly to the diverted OSD in **1 hop**.
+#### Q15: Why does `GRACE` only divert *stripe-creating* writes, and why does it wait for `Metadata COMMIT` before ACKing the client?
+- **Existing stripes** already reside on a specific OSD's local disk; diverting an overwrite for stripe #2 would create conflicting copies across two OSDs. **Stripe-creating writes** allocate brand-new stripes, so routing them to an alternative `PG_diverted` (where the overloaded OSD is absent) avoids hotspots without background migration.
+- **Waiting for `Metadata COMMIT`**: Unlike a normal write where `CRUSH(inode, stripe, M_e)` already points readers to the right OSD, a diverted stripe lives at an override location (`PG_diverted`) that other clients can only discover via the Metanode. Holding the client `Write ACK / COMMIT` until `Metadata COMMIT` finishes guarantees that once the writer unblocks, any other reader calling `open()` immediately sees `{stripe -> PG_diverted}`.
 
 ---
 
@@ -212,9 +262,12 @@ In replicated file systems (like standard Ceph), primary and secondary replicas 
 | Failure Scenario | Detection Mechanism | System Response & Consistency Guarantee |
 | :--- | :--- | :--- |
 | **Paxos Leader (`Node 0`) crashes** | Leader lease (`T_lease`) expires; `Node 1` detects missed heartbeats. | `Node 1` runs Paxos Phase 1 (`Prepare`/`Promise`), recovers $M_e$, becomes new Leader, and commits $M_{e+1}$ marking `Node 0` as `DOWN`. |
-| **Data OSD (`OSD_i`) crashes** | PG peer monitor detects timeout; Paxos commits $M_{e+1}$. | Because storage is single-copy, stripes stored on `OSD_i` are lost; reads/writes to those stripes return an explicit **`-EIO`** (zero silent corruption), while surviving `PGs` continue unaffected. |
-| **Metanode (`OSD_m`) crashes** | PG peer monitor detects timeout; Paxos commits $M_{e+1}$. | Directories mapped to `OSD_m` return `-EIO` until recovered; in-progress `truncate()` operations on surviving Metanodes replay cleanly from their local Metanode journals. |
-| **Client crashes mid-write** | Held SeqDLM tokens expire after lease timeout. | Writes already in an OSD's journal are reconciled via `(client_id, client_write_id)` and preserved; unflushed writes sitting only in the dead client's RAM are lost. |
+| **Data OSD (`OSD_i`) crashes permanently** | PG peer monitor detects timeout; Paxos commits $M_{e+1}$. | Stripes stored on `OSD_i` are lost (single-copy); reads/writes to those stripes return **`-EIO`** (zero silent corruption), while surviving `PGs` continue unaffected. |
+| **Data OSD crashes mid-write & reboots** | OSD inspects its write-ahead journal sequentially on startup. | Unjournaled writes $\rightarrow$ **FAILURE** (client retries). Journaled writes $\rightarrow$ OSD requests client write-back: client reply + flush $\rightarrow$ **SUCCESS**; client timeout with prior flush $\rightarrow$ **SUCCESS**; client timeout without flush $\rightarrow$ **BEST EFFORT** (metadata adjusted). |
+| **Client crashes mid-write** | Held SeqDLM tokens expire after lease timeout. | Writes already in an OSD's journal are reconciled via `(client_id, client_write_id)`; unflushed writes sitting only in the dead client's RAM are lost. |
+| **Crash/timeout during `stat()`** | Metanode RPC timeout querying writers or target OSDs. | `stat()` returns an explicit error (`-EIO` / `-ETIMEDOUT`) rather than violating the $< S_t$ visibility cutoff. |
+| **Crash/timeout during `truncate()`** | Metanode reboot journal scan or OSD RPC timeout. | If unjournaled or an OSD times out before all commit $\rightarrow$ op fails, client resends `truncate()`. If journaled on Metanode before crash $\rightarrow$ Metanode replays `truncate(new_size, mtime, \mu_i)` on reboot. |
+| **Crash/timeout during `mkdir`/`rmdir`/`unlink`/`opendir`** | Client RPC timeout or Metanode unreachable. | Operation fails (`-ETIMEDOUT` / `-EIO`) and the client retries; once `pfs_opendir()` succeeds, `pfs_readdir()` and `pfs_close()` execute locally in RAM without failing. |
 | **Network partition (e.g., 5 vs. 3 nodes)** | Nodes on the majority side (`>= 2/3` Paxos quorum) maintain leader lease. | Majority partition commits $M_{e+1}$ excluding unreachable nodes and continues I/O; minority partition loses quorum and freezes Cluster Map updates. |
 
 ---
@@ -234,29 +287,13 @@ Assume a cluster with **8 nodes (`Nodes 0–7`)**, fixed **stripe size = `4 MB`*
      - **Stripe 1 (`4–8 MB`)**: `CRUSH(42, 1, M_1)` $\rightarrow$ `PG_24` $\rightarrow$ **`Node 6`**
      - **Stripe 2 (`8–10 MB`)**: `CRUSH(42, 2, M_1)` $\rightarrow$ `PG_07` $\rightarrow$ **`Node 4`**
    - Suppose `Node 4` is heavily loaded and returns **`STATUS_GRACE(ttl = 10s, overloaded_PG = PG_07)`**.
-   - Client diverts Stripe 2 to `PG_19` (`Node 2`), attaches `(client_write_id = 3, size = 10 MB, mtime = t_1)` + `delegation_sig`, and sends it to `Node 2`.
-   - `Node 2` caches the data, logs `(3, client_1, t_1, 10 MB, PG_19)` in its journal, sends **`Write ACK`**, flushes to disk, sends **`COMMIT(3)`** (client frees its RAM buffer), and commits `(size = 10 MB, mtime = t_1, stripe 2 -> PG_19)` to `Node 3` (Metanode), then deletes its journal entry.
+   - Client diverts Stripe 2 to `PG_19` (`Node 2`, where `Node 4` is not present), attaches `(client_write_id = 3, size = 10 MB, mtime = t_1)` + `delegation_sig`, and sends it to `Node 2`.
+   - `Node 2` caches the data, logs `(3, client_1, t_1, 10 MB, PG_19)` in its journal, flushes to disk, commits `(size = 10 MB, mtime = t_1, stripe 2 -> PG_19)` to `Node 3` (Metanode), deletes its journal entry, and sends `Write ACK / COMMIT(3)` to the client (which frees its local RAM buffer).
 
 3. **Querying File Size via `stat("/exp/run1/data.bin")`**:
    - Another client calls `stat()` with timestamp $S_t = t_2$.
-   - `Node 3` checks its embedded metadata (`10 MB`) and queries active writers/target OSDs (`Nodes 1, 6, 2`) for any uncommitted updates $< t_2$, returning `size = 10 MB, mtime = t_1` without revoking tokens.
+   - `Node 3` checks its embedded metadata (`10 MB`) and queries active writers and target OSDs (`Nodes 1, 6, 2`) for any uncommitted updates $< t_2$. Provided all respond, it returns `size = 10 MB, mtime = t_1` without revoking tokens.
 
 4. **Shrinking the File via `truncate("/exp/run1/data.bin", 6 MB)`**:
    - Client requests a **`BW` lock** on byte range `[6 MB, 10 MB]`.
-   - `Node 3` revokes active tokens covering `[6 MB, 10 MB]` (`CANCELING` $\rightarrow$ writers drop tokens and `ACK` without flushing), logs `truncate(6 MB)` in `Node 3`'s Metanode journal, instructs `Node 2` to delete **Stripe 2 (`8–10 MB`)** and `Node 6` to zero-fill bytes `2–4 MB` of **Stripe 1 (`4–8 MB`)**, updates embedded size to `6 MB`, and releases `BW`.
-
-
-
-TODO:
-
-1) Separate stat and truncate
-2) Separate all failure recovery
-3) Missing: mkdir, rmdir, unlink, pfsclose, pfssycn, pfs_opendir (simply returns the full directory to the client), pfs_readdir (local, goto next entry), close removes from memory the read.
-Missing failure for the others:
-stat simply returns a failure if cannot reach all with query. Maybe there is a crash to handle first
-if crash during -> op fail, must resend
-truncate, read what we have there. If questions ask me
-pfs_readdir once read full dir should not fail
-also for close
-pfs_opendir fails if timeout by response arrival (or metanode down, must retry if you want it)
-unlink commited immediately not to lose it. 
+   - `Node 3` revokes conflicting tokens covering `[6 MB, 10 MB]` (`CANCELING` $\rightarrow$ writers drop tokens and `ACK` without flushing), logs `TRUNCATE(6 MB, t_3, \mu_i)` in `Node 3`'s Metanode journal, instructs `Node 2` to deallocate **Stripe 2 (`8–10 MB`)** and `Node 6` to set `EOF` and zero-fill bytes `2–4 MB` of **Stripe 1 (`4–8 MB`)**, waits for `COMMIT` from both `Node 2` and `Node 6`, releases `BW`, and clears its journal entry.

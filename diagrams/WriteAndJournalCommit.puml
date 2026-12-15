@@ -32,8 +32,8 @@ group Phase 1: Write with Attached Metadata & Signed Delegation
   note left of CLIENT : Buffer write in local cache\nAssign local client_write_id\nSign delegation capability (sk_cli)
   CLIENT -> OSD : 1. write(data, delta[size, mtime], client_id,\n   client_write_id, signed_token, delegation_sig)
   OSD -> OSD : 2. Verify Signed Token & Delegation\nUpdate Data + Metadata in OSD Cache\nAppend Journal: (client_write_id, client_id, mtime, size)
-  OSD --> CLIENT : 3. Write ACK (Guarantees visibility and if no client crash, correct ordering)
-  note left of CLIENT : Client may delete the metadata since\nit is journaled on the target OSD.
+  OSD --> CLIENT : 3. Write ACK (Guarantees visibility and\n   if no client crash, correct ordering)
+  note left of CLIENT : Client may delete metadata delta\nsince it is journaled on Target OSD
 end
 
 ' ---------------------------------------------------------

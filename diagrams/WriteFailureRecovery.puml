@@ -1,0 +1,83 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 55
+skinparam ranksep 65
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam state {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+}
+
+[*] -down-> NORMAL : "Init Cluster Map (M_e)\n(Single-Copy POSIX Mode)"
+
+state "Normal Write Operation (Map M_e)" as NORMAL #F0FDF4 {
+  state "1-Hop CRUSH Write\n(Signed Tokens + Write-Ahead Journal)" as ACTIVE #DCFCE7
+}
+
+' ---------------------------------------------------------
+' BRANCH 1: PERMANENT OSD FAILURE (PG MONITOR + PAXOS)
+' ---------------------------------------------------------
+state "Permanent OSD Failure (No Reboot)" as OSD_FAIL #FEF2F2 {
+  state "Paxos Quorum Epoch Update\n(M_e -> M_e+1: Mark OSD_i DOWN)" as PAXOS_UPD
+  state "Single-Copy Failure Semantics\n• Lost stripes on OSD_i -> explicit -EIO\n• Zero silent data corruption\n• Surviving PGs continue I/O on M_e+1" as SINGLE_REC
+}
+
+' ---------------------------------------------------------
+' BRANCH 2: OSD CRASH MID-WRITE & REBOOT RECOVERY
+' ---------------------------------------------------------
+state "OSD Crash Mid-Write & Reboot" as NODE_FAIL #FEF9C3 {
+  state "Sequential Journal Recovery\n• Inspect each write journal entry\n• Reconcile via (client_id, client_write_id)" as JRNL_REC
+
+  state "Unjournaled Write\n• No journal entry exists\n• No ACK was given to client" as SN_LOST
+
+  state "Journaled Write\n• Request write-back from client\n• Recover each entry independently" as JRNL_WRITE
+
+  state "Client Does Not Respond" as NO_REPLY
+  state "Client Responds\n• Receive write-back data\n• Flush data to OSD\n• Async update metadata" as CLIENT_REPLY
+
+  state "Data Already Flushed\n• Data is durable\n• Metadata async updated" as DATA_FLUSHED
+  state "Data Not Flushed\n• Write data lost\n• Metadata adjusted only" as DATA_LOST
+
+  state "SUCCESS\n• Data & metadata consistent" as SN_OK #DCFCE7
+  state "FAILURE\n• Write lost; client retries" as SN_FAILURE #FEE2E2
+  state "BEST EFFORT\n• Metadata adjusted\n• Data not recovered" as SN_BEST #E0F2FE
+}
+
+' ---------------------------------------------------------
+' TRANSITIONS
+' ---------------------------------------------------------
+NORMAL -down-> OSD_FAIL : "PG Peer Timeout / Permanent Crash"
+PAXOS_UPD -down-> SINGLE_REC : "Map M_e+1 Committed"
+SINGLE_REC -up-> NORMAL : "Resume on M_e+1"
+
+NORMAL -down-> NODE_FAIL : "OSD Crash Mid-Write"
+NODE_FAIL -down-> JRNL_REC : "OSD Reboots"
+
+JRNL_REC -down-> SN_LOST : "Unjournaled Entry"
+JRNL_REC -down-> JRNL_WRITE : "Journaled Entry"
+
+SN_LOST -down-> SN_FAILURE : "No ACK Sent"
+
+JRNL_WRITE -down-> NO_REPLY : "Client Timeout"
+JRNL_WRITE -down-> CLIENT_REPLY : "Client Responds"
+
+NO_REPLY -down-> DATA_FLUSHED : "Flushed Before Crash"
+NO_REPLY -down-> DATA_LOST : "Not Flushed"
+
+DATA_FLUSHED -down-> SN_OK : "Async Metadata Commit"
+DATA_LOST -down-> SN_BEST : "Metadata Adjustment"
+CLIENT_REPLY -down-> SN_OK : "Flush + Async Metadata"
+
+SN_FAILURE -up-> NORMAL : "Client Retry"
+SN_OK -up-> NORMAL : "Recovery Complete"
+SN_BEST -up-> NORMAL : "Best-Effort Complete"
+
+@enduml

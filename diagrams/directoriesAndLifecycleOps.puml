@@ -1,0 +1,66 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 35
+skinparam ranksep 36
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam participant {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+}
+skinparam sequence {
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+  LifeLineBorderColor #64748B
+  GroupBackgroundColor #F1F5F9
+  GroupBorderColor #475569
+}
+
+actor "Client (pfs.h)" as CLIENT
+participant "Metanode\n(Dir Primary OSD)" as META #EFF6FF
+participant "Target Data OSD(s)" as OSD #F0FDF4
+
+' ---------------------------------------------------------
+' 1. DIRECTORY & NAMESPACE MUTATIONS (MKDIR / RMDIR / UNLINK)
+' ---------------------------------------------------------
+group 1. Namespace Mutations: mkdir(), rmdir(), unlink()
+  CLIENT -> META : mkdir(path) / rmdir(path) / unlink(path)
+  META -> META : Update Directory Object & Embedded Metadata\n(unlink committed immediately to prevent data/namespace loss)
+  alt unlink(path)
+    META -> OSD : Deallocate File Stripes (Async / Immediate Cleanup)
+  end
+  alt Metanode Alive
+    META --> CLIENT : COMMIT / Success
+  else Timeout / Metanode Down
+    META --> CLIENT : Failure (-ETIMEDOUT / -EIO) -> Client Must Retry
+  end
+end
+
+' ---------------------------------------------------------
+' 2. DIRECTORY READ FLOW (PFS_OPENDIR / PFS_READDIR)
+' ---------------------------------------------------------
+group 2. Directory Traversal: pfs_opendir() & pfs_readdir()
+  CLIENT -> META : pfs_opendir(dir_path)
+  alt Metanode Responds Before Timeout
+    META --> CLIENT : Return Full Directory Snapshot to Client Memory
+    note left of CLIENT : pfs_readdir() runs 100% locally in RAM\n(Advances pointer to next entry -> cannot fail)
+  else Timeout / Metanode Down
+    META --> CLIENT : Failure (-ETIMEDOUT / -EIO) -> Client Must Retry
+  end
+end
+
+' ---------------------------------------------------------
+' 3. FILE SYNC & CLOSE (PFS_SYNC / PFS_CLOSE)
+' ---------------------------------------------------------
+group 3. Flush & Cleanup: pfs_sync() & pfs_close()
+  CLIENT -> OSD : pfs_sync(fd): Flush Remaining Buffered Writes
+  OSD --> CLIENT : COMMIT(client_write_id)
+  CLIENT -> CLIENT : pfs_close(fd / dir): Free Cached Read/Dir Buffers\n& Release Local Tokens (Local cleanup -> does not fail)
+end
+
+@enduml

@@ -1,0 +1,61 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 35
+skinparam ranksep 38
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam participant {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+}
+skinparam sequence {
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+  LifeLineBorderColor #64748B
+  GroupBackgroundColor #F1F5F9
+  GroupBorderColor #475569
+}
+
+actor "Caller Client" as CALLER
+participant "Metanode\n(Dir Primary OSD)" as META #EFF6FF
+participant "Other Writer(s)\n(Conflicting Tokens)" as WRITER #FEF9C3
+participant "Involved Data OSD(s)" as OSD #F0FDF4
+
+group Normal Flow: Serialized truncate(path, new_size)
+  CALLER -> META : 1. Request truncate(path, new_size)
+  note right of META : Identify ALL OSDs involved via issued locks.\nMetanode tracks per-OSD sequence numbers (mu_i)\nand coordinates serialization.
+
+  META -> WRITER : 2. Revoke Conflicting Tokens with BW\n(Read, PW, Conflicting Write -> CANCELING)
+  note right of WRITER : Special BW-to-write-holes lock is\nnon-revocable (at max downgradable to NBW).\nNo flush is required for cancellation.
+
+  META -> META : 3. Append TRUNCATE(new_size, mtime, mu_i) to Journal
+  WRITER --> META : 4. Release / Downgrade ACK
+
+  META -> OSD : 5. Execute truncate(new_size, mtime, mu_i)
+
+  alt EXTEND (new_size > old_size)
+    alt Higher-SN write exists
+      OSD -> OSD : 6a. Write zeros to remaining part of affected page
+    else No higher-SN write
+      OSD -> OSD : 6b. Hole (zero-filled on read)
+    end
+  else SHRINK (new_size < old_size)
+    alt Higher-SN write exists
+      OSD -> OSD : 6x. Write zeros to remaining part of affected page
+    else No higher-SN write
+      OSD -> OSD : 6y. Hole, except last page where EOF + zeros after
+    end
+  end
+
+  OSD --> META : 7. OSD truncate COMMIT (after durable ordered effect)
+  note right of META : Must wait for COMMIT from ALL involved OSDs\nbefore returning (guards against Metanode crash)
+  META -> META : 8. Release Special BW Locks & Clear Journal Entry
+  META --> CALLER : 9. truncate() COMMIT
+end
+
+@enduml
