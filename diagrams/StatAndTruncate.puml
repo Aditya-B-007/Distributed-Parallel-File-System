@@ -23,40 +23,40 @@ skinparam sequence {
 
 actor "Caller Client" as CALLER
 participant "Metanode\n(Dir Primary OSD)" as META #EFF6FF
-participant "Active Writer(s)\n(Shared Write Token)" as WRITER #FEF9C3
-participant "Target Data OSD(s)\n(Single-Copy)" as OSD #F0FDF4
+participant "Other Writer(s)\n(Shared Token)" as WRITER #FEF9C3
+participant "Target Data OSD(s)\n(Known via Per-Stripe Tokens)" as OSD #F0FDF4
 
 ' =========================================================
-' PART A: TIMESTAMP-BOUNDED STAT() (NO TOKEN REVOCATION)
+' PART A: TIMESTAMP-BOUNDED STAT() (ABI-COMPLIANT)
 ' =========================================================
-group Part A: Timestamp-Bounded stat() Collection
-  CALLER -> META : 1. stat(path, S_t) [S_t = Caller Timestamp]
-  note right of META : Keep active write tokens intact\n(Query updates with timestamp < S_t)
-  META -> WRITER : 2. Query Cached Metadata Delta (< S_t)
-  META -> OSD : 3. Query Committed Journal Metadata (< S_t)
-  WRITER --> META : 4. Local Cached (size_w, mtime_w)
-  OSD --> META : 5. Committed Journal (size_o, mtime_o)
-  META -> META : 6. Merge & Select Max (size, mtime) < S_t
-  META --> CALLER : 7. Return Bounded stat(size, mtime)
+group Part A: Timestamp-Bounded stat(path, S_t)
+  note left of CALLER : 1. Read own local cached\nmetadata updates first (ABI)
+  CALLER -> META : 2. stat(path, S_t) [S_t = Approx. Global Cutoff]
+  note right of META : For all open files in dir:\nIdentify target OSDs via\nissued per-stripe tokens
+  META -> WRITER : 3. Query Cached Deltas (< S_t)
+  META -> OSD : 4. Query Cached & Journaled Metadata (< S_t)
+  WRITER --> META : 5. Writer Cached (size_w, mtime_w)
+  OSD --> META : 6. OSD Cached/Journaled (size_o, mtime_o)
+  META -> META : 7. Merge Max (size, mtime) < S_t\n• Standard stat(): dir size=0, mtime=ctime\n• ABI Ext stat(): dir size=sum(files), mtime=max(children)
+  META --> CALLER : 8. Return Merged Bounded stat()
 end
 
 ' =========================================================
-' PART B: SEQUENCE-SERIALIZED TRUNCATE()
+' PART B: RANGE-SCOPED & METANODE-JOURNALED TRUNCATE()
 ' =========================================================
-group Part B: Sequence-Serialized truncate(path, new_size)
-  CALLER -> META : 8. Request Exclusive BW Lock & Inode
-  META -> WRITER : 9. Revoke Active Tokens (CANCELING)
-  WRITER --> META : 10. Flush Pending SNs & Revoke ACK
-  META --> CALLER : 11. Grant Blocking Write (BW) Token + SN_trunc
+group Part B: Range-Scoped truncate(path, new_size)
+  CALLER -> META : 9. Request BW Lock for Truncated Byte Range
+  META -> WRITER : 10. CANCELING (Only if Incompatible with Range)
+  note right of WRITER : No flush needed!\nDowngrade / release token
+  WRITER --> META : 11. Token Downgrade / Release ACK
+  META --> CALLER : 12. Grant Range-Scoped BW Token
 
-  CALLER -> OSD : 12. truncate(inode_id, new_size, SN_trunc)
-  OSD -> OSD : 13. Log truncate(SN_trunc) to Write-Ahead Journal
-  note right of OSD : • Extend: Logical zero-filled hole\n• Shrink: Deallocate trailing stripes\n  & zero partial tail page
-  OSD --> CALLER : 14. Journal Commit ACK
-
-  CALLER -> META : 15. Commit Truncated Inode (new_size, mtime, SN_trunc)
-  META -> META : 16. Update Inode & Release BW Lock
-  META --> CALLER : 17. truncate() Complete
+  CALLER -> META : 13. Commit truncate(new_size, mtime)
+  META -> META : 14. Log truncate Entry in Metanode Journal\n& Update Embedded File Metadata
+  META -> OSD : 15. Shrink (Free Trailing Stripes / Zero Tail)\n    or Extend (Logical Zero-Filled Hole)
+  OSD --> META : 16. Storage Update Done
+  META -> META : 17. Release BW Lock & Clear Journal Entry
+  META --> CALLER : 18. truncate() Complete
 end
 
 @enduml

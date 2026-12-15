@@ -3,8 +3,8 @@
 skinparam linetype ortho
 skinparam shadowing false
 skinparam roundcorner 6
-skinparam nodesep 245
-skinparam ranksep 175
+skinparam nodesep 175
+skinparam ranksep 185
 skinparam defaultFontName "SansSerif"
 skinparam defaultFontSize 11
 
@@ -30,34 +30,41 @@ skinparam component {
 ' ---------------------------------------------------------
 ' TOP: CLIENT LOCAL CRUSH CALCULATION
 ' ---------------------------------------------------------
-package "Client Library (Local Lookup - Zero Central Metadata Server)" as CLIENT_PKG {
-  rectangle "Cluster Map (M_e)\nActive OSDs & Weights" as MAP #FEF9C3
-  component "1. Directory CRUSH\nCRUSH(parent_dir_id, M_e)\n-> Metanode (Dir Primary OSD)" as CRUSH_DIR #E0F2FE
-  component "2. Stripe CRUSH\nCRUSH(inode_id, stripe_id, M_e)\n-> Target Data OSD (Single-Copy)" as CRUSH_DATA #E0F2FE
+package "Client Library (Local Lookup - Uniform POSIX File Model)" as CLIENT_PKG {
+  rectangle "Cluster Map (M_e)\nActive OSDs & Placement Groups (PGs)" as MAP #FEF9C3
+  component "1. Parent Directory CRUSH\nCRUSH(grandparent_dir_id, M_e)\n-> Parent Metanode" as CRUSH_PARENT #E0F2FE
+  component "2. Target Directory CRUSH\nCRUSH(parent_dir_id, M_e)\n-> File Metanode" as CRUSH_DIR #E0F2FE
+  component "3. Stripe PG CRUSH\nCRUSH(inode_id, stripe_id, M_e)\n-> PG -> Target OSD (Single-Copy)" as CRUSH_DATA #E0F2FE
 }
 
 ' ---------------------------------------------------------
-' BOTTOM: TARGET OSDs (METANODE VS DATA OSD)
+' BOTTOM: TARGET OSDs (NO INODE INDIRECTION)
 ' ---------------------------------------------------------
 package "Storage Cluster (1-Hop Direct RPCs)" as CLUSTER {
 
-  package "Metanode (Directory Primary OSD)" as META_PKG #F0FDF4 {
-    database "Directory Object\n• Dir Metadata (mode, mtime, size)\n• Embedded File Inodes:\n  - inode_id, policy (Durable/Cache)\n  - Diverted Stripe Map {stripe -> OSD}" as DIR_OBJ
+  package "Parent Metanode" as PARENT_PKG #FEF9C3 {
+    database "Parent Directory Object\n• Holds Child Dir's Own Metadata\n  (mode, mtime, size) for 1-Hop stat()" as PARENT_OBJ
   }
 
-  package "Target Data OSD (Primary OSD)" as DATA_PKG #EFF6FF {
-    database "Local Stripe Store\n• Single-Copy File Stripes\n• KV-Cache Block Objects" as STRIPE_OBJ
+  package "File Metanode (Dir Primary OSD)" as META_PKG #F0FDF4 {
+    database "Directory Layout (ABI-Compliant,\nNo Inode Indirection)\n• Direct Embedded File Metadata:\n  - inode_id, mode, mtime, size\n  - Diverted PG Map {stripe -> PG_div}" as DIR_OBJ
+  }
+
+  package "Target Data OSD (PG Primary)" as DATA_PKG #EFF6FF {
+    database "Local Stripe Store\n• Single-Copy File Stripes\n  (All files uniform, incl. KV caches)" as STRIPE_OBJ
   }
 }
 
 ' ---------------------------------------------------------
 ' CLEAN ORTHOGONAL CONNECTIONS
 ' ---------------------------------------------------------
+MAP -down-> CRUSH_PARENT
 MAP -down-> CRUSH_DIR
 MAP -down-> CRUSH_DATA
 
-CRUSH_DIR -down-> DIR_OBJ : "Step 1: open(path)\nFetch Embedded Inode\n+ Shared Write Token"
-DIR_OBJ -right-> CRUSH_DATA : "Step 2: Check Diverted Map\n(Use Override OSD if Present)"
-CRUSH_DATA -down-> STRIPE_OBJ : "Step 3: read() / write()\n1-Hop Direct Stripe I/O"
+CRUSH_PARENT -down-> PARENT_OBJ : "Dir stat(): Read Child Dir\nMetadata in One Go"
+CRUSH_DIR -down-> DIR_OBJ : "open(path): Fetch Direct\nFile Metadata + Signed Tokens"
+DIR_OBJ -right-> CRUSH_DATA : "Apply Diverted PG\nOverride if Present"
+CRUSH_DATA -down-> STRIPE_OBJ : "read() / write()\n1-Hop Bulk Put/Get"
 
 @enduml

@@ -3,8 +3,8 @@
 skinparam linetype ortho
 skinparam shadowing false
 skinparam roundcorner 6
-skinparam nodesep 35
-skinparam ranksep 42
+skinparam nodesep 75
+skinparam ranksep 122
 skinparam defaultFontName "SansSerif"
 skinparam defaultFontSize 11
 
@@ -16,45 +16,41 @@ skinparam state {
   ArrowThickness 1.3
 }
 
-[*] -down-> NORMAL : "Init Cluster Map (M_e)\n(Single-Copy Mode)"
+[*] -down-> NORMAL : "Init Cluster Map (M_e)\n(Single-Copy POSIX Mode)"
 
 state "Normal Operation (Map M_e)" as NORMAL #F0FDF4 {
-  state "Durable Mode (N-1 Checkpoints)" as DURABLE #DCFCE7
-  state "Cache Mode (N-N KV Blocks)" as CACHE #E0F2FE
+  state "1-Hop CRUSH Data & Metadata I/O\n(Signed Tokens + Write-Ahead Journal)" as ACTIVE #DCFCE7
 }
 
 ' ---------------------------------------------------------
 ' BRANCH 1: STORAGE NODE (OSD) CRASH
 ' ---------------------------------------------------------
-state "OSD Failure Detected" as OSD_FAIL #FEF2F2 {
+state "OSD Failure Detected (PG Monitor)" as OSD_FAIL #FEF2F2 {
   state "Paxos Quorum Epoch Update\n(M_e -> M_e+1: Mark OSD_i DOWN)" as PAXOS_UPD
-  state "Durable Recovery\n• Roll back to last atomic\n  published checkpoint\n• Unreplicated lost stripes -> -EIO" as DUR_REC
-  state "Cache Mode Handling\n• Lost KV blocks -> explicit -EIO\n• Application recomputes block\n• Zero silent corruption" as CACHE_REC
+  state "Single-Copy Failure Semantics\n• Lost stripes on OSD_i -> explicit -EIO\n• Zero silent data corruption\n• Surviving PGs continue I/O on M_e+1" as SINGLE_REC
 }
 
 ' ---------------------------------------------------------
 ' BRANCH 2: CLIENT CRASH MID-WRITE
 ' ---------------------------------------------------------
 state "Client Crash Mid-Write" as CLI_FAIL #FEF9C3 {
-  state "Lease / Token Expiry\n• Revoke held SeqDLM tokens\n• Reconcile SN-ordered journal" as JRNL_REC
-  state "Committed SNs\n• Replayed & preserved\n  in target OSD store" as SN_OK
-  state "Uncommitted Client Cache\n• Unflushed writes lost\n• File hole / best-effort state" as SN_LOST
+  state "Token Expiry & Journal Check\n• Revoke held SeqDLM tokens\n• Reconcile via (client_id, client_write_id)" as JRNL_REC
+  state "Journaled Writes\n• Data flushed & metadata committed\n  or replayed from OSD journal" as SN_OK
+  state "Unflushed Client Buffer\n• Unsent/unacked writes lost\n• Explicit file hole / best-effort state" as SN_LOST
 }
 
 ' ---------------------------------------------------------
 ' ORTHOGONAL TRANSITIONS
 ' ---------------------------------------------------------
-NORMAL -down-> OSD_FAIL : "OSD_i Heartbeat Timeout"
+NORMAL -down-> OSD_FAIL : "PG Peer Timeout / Missed RPC"
 NORMAL -down-> CLI_FAIL : "Client Disconnect / Crash"
 
-PAXOS_UPD -down-> DUR_REC : "Durable Policy"
-PAXOS_UPD -down-> CACHE_REC : "Cache Policy"
+PAXOS_UPD -down-> SINGLE_REC : "Map M_e+1 Committed"
 
-JRNL_REC -down-> SN_OK : "Journaled"
-JRNL_REC -down-> SN_LOST : "Not Journaled"
+JRNL_REC -down-> SN_OK : "In OSD Journal"
+JRNL_REC -down-> SN_LOST : "Only in Client Cache"
 
-DUR_REC -up-> NORMAL : "Resume on M_e+1"
-CACHE_REC -up-> NORMAL : "Resume on M_e+1"
+SINGLE_REC -up-> NORMAL : "Resume on M_e+1"
 SN_OK -up-> NORMAL : "Tokens Released"
 SN_LOST -up-> NORMAL : "Tokens Released"
 

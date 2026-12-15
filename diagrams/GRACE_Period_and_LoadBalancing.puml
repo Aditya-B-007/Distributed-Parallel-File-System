@@ -17,48 +17,45 @@ skinparam sequence {
   ArrowColor #1E293B
   ArrowThickness 1.3
   LifeLineBorderColor #64748B
-  BoxBackgroundColor #F8FAFC
-  BoxBorderColor #94A3B8
   GroupBackgroundColor #F1F5F9
   GroupBorderColor #475569
 }
 
 actor "Writer Client" as WC
-participant "Primary OSD\n(Overloaded)" as OSD1 #FEF2F2
-participant "Next CRUSH OSD\n(Diverted Target)" as OSD2 #F0FDF4
+participant "Primary OSD\n(Overloaded PG)" as OSD1 #FEF2F2
+participant "Diverted OSD\n(Target PG_diverted)" as OSD2 #F0FDF4
 participant "Metanode\n(Dir Primary OSD)" as META #EFF6FF
 actor "Later Reader" as RC
 
 ' ---------------------------------------------------------
-' PHASE 1: OVERLOAD DETECTION & GRACE HINT
+' PHASE 1: OVERLOAD EXCEPTION ON EXTENDING WRITE
 ' ---------------------------------------------------------
-group Phase 1: Overload Detection & GRACE Hint
-  WC -> OSD1 : 1. Create New Stripe (stripe_id)
+group Phase 1: Overload Exception on File-Extending Write
+  WC -> OSD1 : 1. write(data extending file) -> Target PG_orig
   note right of OSD1 : Local I/O queue > threshold\nEnters GRACE state
-  OSD1 --> WC : 2. STATUS_GRACE (ttl = T_grace)\n[Existing stripes still served normally]
+  OSD1 --> WC : 2. Exception: STATUS_GRACE(ttl = T_grace, overloaded_PG = PG_orig)\n[Reads/writes to existing stripes proceed normally]
 end
 
 ' ---------------------------------------------------------
-' PHASE 2: DIVERTED WRITE + PIGGYBACKED METADATA UPDATE
+' PHASE 2: PG DIVERSION & JOURNAL RECORDING
 ' ---------------------------------------------------------
-group Phase 2: Diverted Write & Piggybacked Inode Update
-  note left of WC : Cache GRACE lease (T_grace)\nPick next OSD in CRUSH list
-  WC -> OSD2 : 3. Write New Stripe + Metadata Delta
-  OSD2 -> OSD2 : 4. Journal & Commit Stripe (SN)
-  OSD2 -> META : 5. Forward Metadata Update\n{size, mtime, stripe_id -> OSD2}
-  META -> META : 6. Save Override in File Inode
-  META --> OSD2 : 7. Metadata Commit ACK
-  OSD2 --> WC : 8. Write Commit ACK
+group Phase 2: Diverted PG Selection & Journal Recording
+  note left of WC : Cache GRACE lease for PG_orig\nSelect alternative PG_diverted
+  WC -> OSD2 : 3. write(data, delta, PG_diverted) [Standard Write Flow]
+  OSD2 -> OSD2 : 4. Record PG_diverted in Journal\n& Flush (See Write Diagram)
+  OSD2 -> META : 5. Commit Metadata + {stripe -> PG_diverted}
+  META --> OSD2 : 6. Metadata COMMIT
+  OSD2 --> WC : 7. Write ACK / COMMIT
 end
 
 ' ---------------------------------------------------------
-' PHASE 3: FUTURE 1-HOP READ (NO REDIRECT STUB NEEDED)
+' PHASE 3: SUBSEQUENT 1-HOP READ
 ' ---------------------------------------------------------
-group Phase 3: Subsequent 1-Hop Read
-  RC -> META : 9. open(path)
-  META --> RC : 10. File Inode (contains {stripe_id -> OSD2})
-  RC -> OSD2 : 11. 1-Hop Read (stripe_id)
-  OSD2 --> RC : 12. Stripe Data
+group Phase 3: Subsequent 1-Hop Read via Diverted PG
+  RC -> META : 8. open(path)
+  META --> RC : 9. Embedded Metadata (includes {stripe -> PG_diverted})
+  RC -> OSD2 : 10. 1-Hop Read from PG_diverted
+  OSD2 --> RC : 11. Stripe Data
 end
 
 @enduml

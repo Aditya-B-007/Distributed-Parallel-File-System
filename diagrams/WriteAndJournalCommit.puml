@@ -4,7 +4,7 @@ skinparam linetype ortho
 skinparam shadowing false
 skinparam roundcorner 6
 skinparam nodesep 35
-skinparam ranksep 40
+skinparam ranksep 38
 skinparam defaultFontName "SansSerif"
 skinparam defaultFontSize 11
 
@@ -17,44 +17,41 @@ skinparam sequence {
   ArrowColor #1E293B
   ArrowThickness 1.3
   LifeLineBorderColor #64748B
-  BoxBackgroundColor #F8FAFC
-  BoxBorderColor #94A3B8
   GroupBackgroundColor #F1F5F9
   GroupBorderColor #475569
 }
 
 actor "Client (pfs.h)" as CLIENT
-participant "Metanode\n(Dir Primary OSD)" as META #EFF6FF
 participant "Target Data OSD\n(Single-Copy)" as OSD #F0FDF4
+participant "Metanode\n(Dir Primary OSD)" as META #EFF6FF
 
 ' ---------------------------------------------------------
-' PHASE 1: OPEN & UPFRONT SHARED WRITE TOKEN
+' PHASE 1: BUFFERED WRITE & CACHE + JOURNAL UPDATE
 ' ---------------------------------------------------------
-group Phase 1: Open & Shared Write Token Acquisition
-  CLIENT -> META : 1. open(path, O_WRONLY) [HMAC]
-  META --> CLIENT : 2. File Inode + Shared Write Token\n(No separate lock round-trip needed)
+group Phase 1: Write with Attached Metadata & Signed Delegation
+  note left of CLIENT : Buffer write in local cache\nAssign local client_write_id\nSign delegation capability (sk_cli)
+  CLIENT -> OSD : 1. write(data, delta[size, mtime], client_id,\n   client_write_id, signed_token, delegation_sig)
+  OSD -> OSD : 2. Verify Signed Token & Delegation\nUpdate Data + Metadata in OSD Cache\nAppend Journal: (client_write_id, client_id, mtime, size)
+  OSD --> CLIENT : 3. Write ACK (Immediate Visibility in OSD Cache)
 end
 
 ' ---------------------------------------------------------
-' PHASE 2: BUFFERED WRITE & WRITE-AHEAD JOURNALING
+' PHASE 2: DISK FLUSH & EARLY CLIENT BUFFER RELEASE
 ' ---------------------------------------------------------
-group Phase 2: Buffered Write & SN-Ordered Journal Commit
-  note left of CLIENT : Buffer write in local cache\nAssign monotonic SN & timestamp
-  CLIENT -> OSD : 3. write(inode_id, stripe_id, data, SN) [HMAC]
-  OSD -> OSD : 4. Verify HMAC & SeqDLM Token\nAppend Data + Metadata Delta to Journal (SN)
-  OSD --> CLIENT : 5. Remote-Memory ACK\n(Unblocks async / cache-mode caller)
+group Phase 2: Storage Flush & Early Client Commit
+  OSD -> OSD : 4. Flush Data to Persistent Storage\n(Data on disk + metadata in journal -> crash-safe)
+  OSD --> CLIENT : 5. COMMIT(client_write_id)
+  note left of CLIENT : Client deletes write buffer\nfor client_write_id
 end
 
 ' ---------------------------------------------------------
-' PHASE 3: METADATA COMMIT & CACHE EVICTION
+' PHASE 3: METADATA COMMIT & JOURNAL CLEANUP
 ' ---------------------------------------------------------
-group Phase 3: Storage Flush, Metadata Commit & Cache Eviction
-  OSD -> OSD : 6. Flush Stripe Data to Local NVMe/SSD
-  OSD -> META : 7. Commit Metadata Delta (size, mtime, SN)
-  META -> META : 8. Update Embedded File Inode
-  META --> OSD : 9. Metadata Commit ACK
-  OSD --> CLIENT : 10. Durable COMMIT Notification (SN)
-  note left of CLIENT : Evict SN entry from\nlocal write-back cache
+group Phase 3: Metanode Commit & Journal Entry Deletion
+  OSD -> META : 6. Metadata Delta (size, mtime,\n   signed_token, delegation_sig) [No SN Needed]
+  META -> META : 7. Verify Token + Delegation\nUpdate Max(size, mtime) in Embedded Metadata
+  META --> OSD : 8. Metadata COMMIT (No Separate ACK)
+  OSD -> OSD : 9. Delete Committed Entry from Journal
 end
 
 @enduml

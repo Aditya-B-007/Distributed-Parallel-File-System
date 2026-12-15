@@ -27,27 +27,28 @@ participant "Nodes 1..2\n(Paxos Acceptors + OSDs)" as ACCEPTORS #F0FDF4
 participant "Nodes 3..7\n(Learner OSDs)" as LEARNERS #EFF6FF
 
 ' ---------------------------------------------------------
-' PHASE 1: LEADER ELECTION & LEASE (ONCE ON STARTUP/FAILOVER)
+' PHASE 1: LEADER ELECTION & LEASE (AMORTIZED)
 ' ---------------------------------------------------------
 group Phase 1: Leader Election & Lease (Amortized)
   LEADER -> ACCEPTORS : 1. Prepare(ballot_n)
   ACCEPTORS --> LEADER : 2. Promise(ballot_n, last_accepted_M_e)
-  note right of LEADER : Acquires Leader Lease (T_lease)\nNo Phase 1 needed while lease holds
+  note right of LEADER : Acquires Leader Lease (T_lease)\nNormal RPCs also confirm peer aliveness
 end
 
 ' ---------------------------------------------------------
-' PHASE 2: CLUSTER MAP UPDATE (NODE JOIN / CRASH / GRACE)
+' PHASE 2: PG PEER FAILURE REPORT & PAXOS MAP COMMIT
 ' ---------------------------------------------------------
-group Phase 2: Cluster Map Update (M_e -> M_e+1)
-  ACCEPTORS -> LEADER : 3. Heartbeat Alert: OSD_5 Unreachable
+group Phase 2: PG Peer Monitoring & Cluster Map Update (M_e -> M_e+1)
+  note over LEARNERS : No replicas -> each OSD monitors\npeers across its PGs directly
+  LEARNERS -> LEADER : 3. PG Failure Report: OSD_5 Unreachable
   LEADER -> ACCEPTORS : 4. Accept(ballot_n, epoch e+1, M_e+1)
   ACCEPTORS --> LEADER : 5. Accepted(epoch e+1) [Majority 2/3 Reached]
   LEADER -> LEARNERS : 6. Commit(epoch e+1, M_e+1)
-  note over LEADER, LEARNERS : All active OSDs apply M_e+1\nand recompute local CRUSH rings
+  note over LEADER, LEARNERS : All active OSDs apply M_e+1\nand recompute local CRUSH PGs
 end
 
 ' ---------------------------------------------------------
-' PHASE 3: LAZY CLIENT EPOCH SYNCHRONIZATION
+' PHASE 3: PIGGYBACKED CLIENT EPOCH SYNCHRONIZATION
 ' ---------------------------------------------------------
 group Phase 3: Piggybacked Client Map Sync
   CLIENT -> LEARNERS : 7. Read/Write RPC (client_epoch = e)
