@@ -114,30 +114,84 @@ To absorb hotspots without background data migration:
 
 ---
 
-## 5. Multi-Paxos Consistency & Per-Operation Failure Recovery
+## 5. Failure Model & Per-Operation Crash Recovery
 
-### PG Peer Monitoring & Multi-Paxos (`PaxosBasedConsistency.puml`)
-- **Self-Monitoring Without Replicas**: Because stripes are single-copy, each OSD monitors peers within its own Placement Groups (treating any normal RPC interaction as proof of aliveness).
-- **Leader-Based Multi-Paxos (`Nodes 0–2`)**: `Node 0` acts as Paxos Leader (holding a time lease so cluster map updates commit in 1 round-trip) and `Nodes 1–2` act as Acceptors (`2/3` majority), while `Nodes 3–7` act as Learners.
-- **Coordinator Failover**: If `Node 0` crashes, its lease expires; `Node 1` runs Paxos Phase 1 (`Prepare` / `Promise`) to recover the latest accepted map $M_e$, becomes the new Leader, and commits $M_{e+1}$ marking `Node 0` as `DOWN`.
-- **Lazy Client Synchronization**: Clients do not poll Paxos; outdated map epochs are updated lazily via piggybacked $M_{e+1}$ replies on normal RPCs.
-- **Scope Boundary**: Multiple simultaneous PG failures are outside the tested fault model (in a single-copy design without replicas, concurrent multi-PG outages leave affected stripes unrecoverable until nodes return).
+Unlike ccPFS—which provides no server recovery and assumes the entire HPC job restarts from scratch after a crash—our system defines explicit, per-operation recovery semantics over **single-copy storage** (no data replication).
 
-### Per-Operation Failure Recovery Models
-
-1. **Write Failure & OSD Reboot Recovery (`WriteFailureRecovery.puml`)**:
-   - **Permanent OSD Crash (No Reboot)**: Paxos commits $M_{e+1}$ marking `OSD_i` as `DOWN`. Reads/writes targeting unreplicated stripes lost on `OSD_i` return an explicit **`-EIO`** (zero silent corruption), while surviving `PGs` continue on $M_{e+1}$.
-   - **OSD Crash Mid-Write & Reboot (Sequential Journal Recovery)**: Upon reboot, the OSD inspects each journal entry sequentially via `(client_id, client_write_id)`:
-     - *Unjournaled write*: No journal entry exists and no ACK was sent to the client $\rightarrow$ **FAILURE** (write is lost; client must retry).
-     - *Journaled write*: The OSD requests write-back data from the client for each entry independently:
-       - **Client responds**: OSD receives write-back data, flushes to disk, and asynchronously updates metadata $\rightarrow$ **SUCCESS** (data and metadata consistent).
-       - **Client does not respond (timeout)**: If data was already flushed before the crash, async metadata update completes (**SUCCESS**); if data was not flushed, metadata is adjusted only (**BEST EFFORT**—metadata adjusted, data not recovered).
-
-2. **Truncate Failure & Recovery (`TruncateFailureRecovery.puml`)**:
-   - **Client or OSD Timeout Before All COMMITs**: The operation fails (`-EIO` / `-ETIMEDOUT`) and the client must resend `truncate()`.
-   - **Metanode Crash & Reboot**: On reboot, the Metanode inspects its journal. If the `TRUNCATE(new_size, mtime, \mu_i)` entry is present, it replays the truncate across all involved OSDs until all commit; if unjournaled, the operation was lost and the client resends.
+### 5.1 Fault Assumptions & Scope Boundaries
+- **Node Crash-Stop & Crash-Reboot**: Individual OSDs/Metanodes or clients may crash mid-operation and either remain permanently offline or reboot with their local persistent storage and write-ahead journals intact.
+- **Transient Network Delays & Stale Epochs**: RPCs may experience temporary timeouts or arrive at a node holding a newer Cluster Map epoch ($M_{e+1}$).
+- **Single-Copy Data Availability Trade-Off**: Because stripes are stored on a single OSD without replicas, permanent loss of an OSD renders its stored stripes unavailable. Rather than returning stale or silent garbage, the file system surfaces an explicit **`-EIO`** error on affected stripes while keeping all surviving Placement Groups (`PGs`) operational.
+- **Scope Boundary**: Simultaneous multi-PG failures are outside the tested fault model; concurrent outages across multiple PGs leave affected stripes unrecoverable until nodes return.
 
 ---
+
+### 5.2 Cluster Map Consensus & Node Failure Detection (`PaxosBasedConsistency.puml`)
+Every client and server relies on a consistent **Cluster Map ($M_e$)** so local CRUSH calculations agree on which nodes are alive:
+1. **Self-Monitoring by Placement Group (PG)**: Because there are no replica peers exchanging replication heartbeats, each OSD monitors peer OSDs sharing its active `PGs` and treats any normal read/write RPC interaction as implicit proof of aliveness.
+2. **Leader-Based Multi-Paxos (`Nodes 0–2`)**: `Node 0` acts as the **Paxos Leader** (holding a time lease $T_{\text{lease}}$ so map updates commit in one round-trip) and `Nodes 1–2` act as **Acceptors** (`2/3` quorum), while `Nodes 3–7` act as **Learners**. When a PG peer times out, the detecting OSD reports the failure to `Node 0`, which commits $M_{e+1}$ marking the failed node `DOWN`.
+3. **Leader Failover**: If `Node 0` itself crashes, its leader lease expires; `Node 1` runs Paxos Phase 1 (`Prepare` / `Promise`) to recover the latest accepted map $M_e$, assumes leadership, and commits $M_{e+1}$ marking `Node 0` as `DOWN`.
+4. **Lazy Client Epoch Synchronization**: Clients never poll Paxos. Whenever a client sends an RPC with an outdated epoch ($e < e+1$), the contacted OSD piggybacks $M_{e+1}$ onto its reply so the client updates its local CRUSH map and retries immediately.
+
+---
+
+### 5.3 Per-Operation Failure & Recovery Flows
+
+#### 1. `open()` Failure Recovery (`openFailureRecovery.puml`)
+When `open(path, flags)` is sent to `CRUSH(parent_dir_id, M_e)` and times out or fails:
+- **Stale Cluster Map ($M_e < M_{e+1}$)**: If a peer replies with a newer map $M_{e+1}$, the client updates its local CRUSH ring, recomputes `CRUSH(parent_dir_id, M_{e+1})`, and retries `open()`.
+- **Transient Timeout / Metanode Reboot**: Because directory objects and embedded file metadata are persisted on disk, if `OSD_m` is still `UP` (or reboots quickly), the client retries `open(path)` and receives its embedded metadata and signed per-stripe tokens.
+- **Permanent Metanode Crash**: Once Paxos commits $M_{e+1}$ marking `OSD_m` as `DOWN`, the single-copy directory object hosted on `OSD_m` is unavailable, and `open()` returns **`-EIO`** to the application while directories on surviving nodes remain unaffected.
+
+#### 2. `read()` Failure Recovery (`readFailureRecovery.puml`)
+When a cache-miss `read()` sends a Bulk `Get` RPC to Target Data `OSD_i` and fails:
+- **Stale Cluster Map ($M_e < M_{e+1}$)**: The client applies the piggybacked map $M_{e+1}$, resolves the current target OSD (or `PG_diverted` override), and retries the Bulk `Get`.
+- **Transient Delay / OSD Reboot**: If `OSD_i` remains `UP` in $M_e$ or reboots, the client retries the `read()` RPC and retrieves the stripe from `OSD_i`'s storage.
+- **Permanent Data OSD Crash**: Once Paxos commits $M_{e+1}$ marking `OSD_i` as `DOWN`, any unreplicated stripe stored on `OSD_i` is lost; `read()` immediately returns **`-EIO`** (preventing silent data corruption), while reads to stripes on surviving OSDs continue normally.
+
+#### 3. `write()` Failure & OSD Reboot Recovery (`WriteFailureRecovery.puml`)
+Write failures are handled across three distinct scenarios:
+- **Permanent OSD Failure (No Reboot)**: Paxos commits $M_{e+1}$ marking `OSD_i` as `DOWN`; subsequent writes targeting lost stripes on `OSD_i` fail explicitly with **`-EIO`**.
+- **Client Crash Mid-Write**: Held SeqDLM tokens expire after their lease timeout. Writes already appended to an OSD's journal are preserved and reconciled via `(client_id, client_write_id)`, whereas unflushed writes still sitting solely in the crashed client's RAM are lost.
+- **OSD Crash Mid-Write & Reboot (Sequential Journal Recovery)**: Upon reboot, `OSD_i` scans its write-ahead journal entries sequentially via `(client_id, client_write_id)`:
+  1. **Unjournaled Write**: No journal entry exists on disk and no `Write ACK` was ever sent to the client $\rightarrow$ **`FAILURE`** (write is lost; client must retry).
+  2. **Journaled Write**: For each journaled entry, `OSD_i` contacts the originating client to request write-back of the buffered data:
+     - *Client responds*: `OSD_i` receives the write-back payload, flushes it to persistent storage, and asynchronously commits `(size, mtime)` to the Metanode $\rightarrow$ **`SUCCESS`** (data and metadata are consistent).
+     - *Client does not respond (timeout)*: If `OSD_i` had already flushed the data payload to disk before crashing, the asynchronous Metanode update completes $\rightarrow$ **`SUCCESS`**; if the data was not yet flushed to disk, only the metadata delta is reconciled $\rightarrow$ **`BEST EFFORT`** (metadata adjusted, unpersisted data lost).
+
+#### 4. `stat()` Failure Handling (`stat.puml`)
+Because `stat(path, S_t)` aggregates cached and journaled metadata deltas below the approximate global cutoff $S_t$ across all active writers and per-stripe target OSDs:
+- If **all** queried writers and target OSDs respond, the Metanode merges `max(size, mtime) < S_t` and returns the bounded `stat()` result.
+- If **any** queried writer or target OSD times out or is unreachable, the Metanode cannot guarantee that a larger `size` or `mtime` prior to $S_t$ was not missed—so `stat()` returns an explicit error (**`-EIO` / `-ETIMEDOUT`**) rather than silently returning stale metadata.
+
+#### 5. `truncate()` Failure & Recovery (`truncateFailureRecovery.puml`)
+`truncate(path, new_size)` is serialized by the Metanode using per-OSD sequence numbers ($\mu_i$), a range-scoped `BW` lock, and a **Metanode-side journal**:
+- **Client or Involved OSD Timeout Before All COMMITs**: Because the Metanode requires `COMMIT` from *every* involved OSD before returning to the caller, any timeout or crash prior to full completion fails the operation (**`-EIO` / `-ETIMEDOUT`**), and the client must resend `truncate()`.
+- **Metanode Crash & Reboot**: On startup, the Metanode inspects its local journal:
+  - If the `TRUNCATE(new_size, mtime, \mu_i)` record is present, the Metanode **replays** the truncate RPCs across all involved OSDs until all commit, then releases the special `BW` locks and clears the journal entry.
+  - If the crash occurred before journaling `TRUNCATE`, the operation was never committed and the client resends `truncate()`.
+
+#### 6. Namespace & Lifecycle Operation Failures (`directoriesAndLifecycleOps.puml`)
+- **`mkdir()`, `rmdir()`, `unlink()`**: Mutate the directory object directly on the Metanode (`unlink` commits immediately to prevent namespace/data loss, followed by OSD stripe deallocation). If the Metanode times out or is down before committing, the RPC fails (`-ETIMEDOUT` / `-EIO`) and the client retries.
+- **`pfs_opendir()` vs. `pfs_readdir()`**: `pfs_opendir()` fetches the entire directory snapshot in one RPC; if a timeout occurs before response arrival or the Metanode is down, it fails and the client retries. Once `pfs_opendir()` succeeds, `pfs_readdir()` advances a local cursor in client RAM and cannot fail over the network.
+- **`pfs_sync()` vs. `pfs_close()`**: `pfs_sync(fd)` flushes remaining dirty client buffers to Target OSDs (failing with `-EIO` / `-ETIMEDOUT` if an OSD is unreachable), whereas `pfs_close(fd / dir)` performs purely local memory/buffer cleanup in client RAM and never fails.
+
+---
+
+### 5.4 Complete Failure & Recovery Summary Matrix
+
+| Operation / Component | Failure Event | Recovery Mechanism & Outcome |
+| :--- | :--- | :--- |
+| **Paxos Leader (`Node 0`)** | Leader crashes; lease `T_lease` expires | `Node 1` runs Paxos Phase 1 (`Prepare`/`Promise`), recovers $M_e$, becomes Leader, and commits $M_{e+1}$ (`Node 0 = DOWN`). |
+| **`open()`** | Stale map, Metanode timeout, or crash | Piggybacked $M_{e+1}$ retry; retry on reboot; **`-EIO`** if single-copy Metanode is permanently `DOWN`. |
+| **`read()`** | Stale map, OSD timeout, or permanent crash | Piggybacked $M_{e+1}$ retry; retry on transient delay; **`-EIO`** on lost single-copy stripes (zero silent corruption). |
+| **`write()` (OSD permanent crash)** | PG peer monitor timeout $\rightarrow$ Paxos $M_{e+1}$ | Stripes on crashed `OSD_i` are lost $\rightarrow$ explicit **`-EIO`**; surviving `PGs` continue unaffected. |
+| **`write()` (OSD crash & reboot)** | Sequential journal scan via `(client_id, client_write_id)` | Unjournaled $\rightarrow$ **`FAILURE`** (retry). Journaled $\rightarrow$ client write-back or prior flush yields **`SUCCESS`**; timeout without flush yields **`BEST EFFORT`**. |
+| **`write()` (Client crash)** | Client disconnects mid-write | Tokens expire; journaled writes preserved on OSDs; unflushed client RAM buffers discarded. |
+| **`stat(path, S_t)`** | Active writer or target OSD unreachable | Returns **`-EIO` / `-ETIMEDOUT`** rather than violating the $< S_t$ cutoff guarantee. |
+| **`truncate()`** | OSD timeout or Metanode crash mid-op | OSD timeout $\rightarrow$ op fails, client resends. Metanode reboot $\rightarrow$ replays journaled `TRUNCATE(..., \mu_i)` across OSDs. |
+| **`mkdir` / `rmdir` / `unlink` / `opendir`** | Metanode unreachable or response timeout | Fails with **`-ETIMEDOUT` / `-EIO`**; client retries (`unlink` commits immediately once reached). |
+| **`pfs_readdir` / `pfs_close`** | Any network state after `opendir` / `open` | Executes 100% locally in client RAM; cannot fail over the network. |
 
 ## 6. Architectural Deep-Dive & Textbook Q&A
 
