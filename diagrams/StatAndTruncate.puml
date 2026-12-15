@@ -42,21 +42,74 @@ group Part A: Timestamp-Bounded stat(path, S_t)
 end
 
 ' =========================================================
-' PART B: RANGE-SCOPED & METANODE-JOURNALED TRUNCATE()
+' PART B: SEQUENCE-NUMBERED, METANODE-JOURNALED TRUNCATE()
 ' =========================================================
-group Part B: Range-Scoped truncate(path, new_size)
-  CALLER -> META : 9. Request BW Lock for Truncated Byte Range
-  META -> WRITER : 10. CANCELING (Only if Incompatible with Range)
-  note right of WRITER : No flush needed!\nDowngrade / release token
-  WRITER --> META : 11. Token Downgrade / Release ACK
-  META --> CALLER : 12. Grant Range-Scoped BW Token
 
-  CALLER -> META : 13. Commit truncate(new_size, mtime)
-  META -> META : 14. Log truncate Entry in Metanode Journal\n& Update Embedded File Metadata
-  META -> OSD : 15. Shrink (Free Trailing Stripes / Zero Tail)\n    or Extend (Logical Zero-Filled Hole)
-  OSD --> META : 16. Storage Update Done
-  META -> META : 17. Release BW Lock & Clear Journal Entry
-  META --> CALLER : 18. truncate() Complete
+group Part B: Serialized truncate(path, new_size)
+
+  CALLER -> META : 1. Request truncate(path, new_size)
+
+  note right of META
+    Identify ALL OSDs involved in the file by given locks.
+    Metanode knows the per-OSD sequence numbers
+    and coordinates serialization.
+  end note
+
+  META -> WRITER : 2. Revoke all conflicting tokens with a BW
+  note right of WRITER
+    Revoke:
+    - Read tokens
+    - Protected write tokens
+    - Conflicting write tokens (CANCELING)
+
+    Special BW-to-write-holes lock is
+    non-revocable once granted, at max downgradable to NBW.
+    Can control this since you are the one giving tokens.
+    No flush is required for cancellation.
+  end note
+
+  META -> META : 3. Append TRUNCATE(new_size, mtime,\nper-OSD sequence numbers mu_i) to journal
+  WRITER --> META : 4. Realese Ack
+
+  note right of META
+    Journal commit guarantees that the
+    truncate will take effect in sequence if all metanodes do not go down.
+  end note
+
+  META -> OSD : 5. Execute truncate(new_size, mtime, mu_i)
+
+  alt EXTEND (new_size > old_size)
+
+    alt Higher-SN write exists
+      OSD -> OSD : 6a. Write zeros to remaining\npart of affected page
+    else No higher-SN write
+      OSD -> OSD : 6b. Hole\n(zero-filled on read)
+    end
+
+  else SHRINK (new_size < old_size)
+
+    alt Higher-SN write exists
+      OSD -> OSD : 6x. Write zeros to remaining\npart of affected page
+    else No higher-SN write
+      OSD -> OSD : 6y. Hole, except last page where EOF + zeros after
+    end
+
+  end
+
+  OSD --> META : 7. OSD truncate committed \n(only after durable ordered effect)
+
+  note right of META
+    Wait for COMMIT from ALL involved OSDs.
+    Journal commit alone is not sufficient
+    to return truncate commit to the client because of metanode crash.
+  end note
+
+  META -> META : 8. Release special BW locks
+
+  META -> META : 9. Clear journal entry
+
+  META --> CALLER : 10. truncate() COMMIT
+
 end
 
 @enduml

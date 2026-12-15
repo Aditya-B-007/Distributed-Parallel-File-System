@@ -30,28 +30,103 @@ state "OSD Failure Detected (PG Monitor)" as OSD_FAIL #FEF2F2 {
   state "Single-Copy Failure Semantics\n• Lost stripes on OSD_i -> explicit -EIO\n• Zero silent data corruption\n• Surviving PGs continue I/O on M_e+1" as SINGLE_REC
 }
 
-' ---------------------------------------------------------
-' BRANCH 2: CLIENT CRASH MID-WRITE
-' ---------------------------------------------------------
-state "Client Crash Mid-Write" as CLI_FAIL #FEF9C3 {
-  state "Token Expiry & Journal Check\n• Revoke held SeqDLM tokens\n• Reconcile via (client_id, client_write_id)" as JRNL_REC
-  state "Journaled Writes\n• Data flushed & metadata committed\n  or replayed from OSD journal" as SN_OK
-  state "Unflushed Client Buffer\n• Unsent/unacked writes lost\n• Explicit file hole / best-effort state" as SN_LOST
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 75
+skinparam ranksep 122
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam state {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+  ArrowColor #1E293B
+  ArrowThickness 1.3
 }
 
+[*] -down-> NORMAL : "Init Cluster Map (M_e)\n(Single-Copy POSIX Mode)"
+
+state "Normal Operation (Map M_e)" as NORMAL #F0FDF4 {
+  state "1-Hop CRUSH Data & Metadata I/O\n(Signed Tokens + Write-Ahead Journal)" as ACTIVE #DCFCE7
+}
+
+' ---------------------------------------------------------
+' BRANCH 1: STORAGE NODE (OSD) CRASH
+' ---------------------------------------------------------
+state "OSD Failure Detected (PG Monitor)" as OSD_FAIL #FEF2F2 {
+  state "Paxos Quorum Epoch Update\n(M_e -> M_e+1: Mark OSD_i DOWN)" as PAXOS_UPD
+  state "Single-Copy Failure Semantics\n• Lost stripes on OSD_i -> explicit -EIO\n• Zero silent data corruption\n• Surviving PGs continue I/O on M_e+1" as SINGLE_REC
+}
+
+
+' ---------------------------------------------------------
+' BRANCH 2: OSD CRASH MID-WRITE
+' ---------------------------------------------------------
+state "OSD Crash Mid-Write" as NODE_FAIL #FEF9C3 {
+  state "Entry-by-Entry Journal Sequential Recovery\n• Inspect each write journal entry\n• Reconcile via (client_id, client_write_id)" as JRNL_REC
+
+  state "Unjournaled Write\n• No journal entry exists\n• No ACK was given to client\n• Write is lost; client should retry" as SN_LOST
+
+  state "Journaled Write\n• Request write-back from client\n• Recover each entry independently" as JRNL_WRITE
+
+  state "Client Does Not Respond" as NO_REPLY
+
+  state "Data Flushed\n• Data is durable\n• Metadata asynchronously updated" as DATA_FLUSHED
+
+  state "Data Not Flushed\n• Write lost\n• Metadata adjusted only" as DATA_LOST
+
+  state "Client Responds\n• Receive write-back data\n• Flush data to OSD\n• Asynchronously update metadata" as CLIENT_REPLY
+
+  state "SUCCESS\n• Data and metadata consistent" as SN_OK
+
+  state "FAILURE\n• Write lost\n• Client must retry" as SN_FAILURE
+
+  state "BEST EFFORT\n• Metadata adjusted\n• Data not recovered" as SN_BEST
+}
+
+' ---------------------------------------------------------
+' RECOVERY TRANSITIONS
+' ---------------------------------------------------------
+
+NORMAL -down-> NODE_FAIL : "Node Crash along with replicas and then reboots"
+
+NODE_FAIL -down-> JRNL_REC : "OSD Reboots"
+
+JRNL_REC -down-> SN_LOST : "Unjournaled Entry"
+JRNL_REC -down-> JRNL_WRITE : "Journaled Entry"
+
+JRNL_WRITE -down-> NO_REPLY : "Client Timeout / No Response"
+JRNL_WRITE -down-> CLIENT_REPLY : "Client Responds"
+
+NO_REPLY -down-> DATA_FLUSHED : "Data Already Flushed"
+NO_REPLY -down-> DATA_LOST : "Data Not Flushed"
+
+DATA_FLUSHED -down-> SN_OK : "Async Metadata Update"
+DATA_LOST -down-> SN_BEST : "Metadata Adjustment"
+
+CLIENT_REPLY -down-> SN_OK : "Data Flush + Async Metadata Update"
+
+SN_LOST -down-> SN_FAILURE : "Unjournaled Write"
+
+SN_FAILURE -up-> NORMAL : "Client Retry"
+SN_OK -up-> NORMAL : "Recovery Complete"
+SN_BEST -up-> NORMAL : "Best-Effort Recovery Complete"
 ' ---------------------------------------------------------
 ' ORTHOGONAL TRANSITIONS
 ' ---------------------------------------------------------
 NORMAL -down-> OSD_FAIL : "PG Peer Timeout / Missed RPC"
-NORMAL -down-> CLI_FAIL : "Client Disconnect / Crash"
 
 PAXOS_UPD -down-> SINGLE_REC : "Map M_e+1 Committed"
 
-JRNL_REC -down-> SN_OK : "In OSD Journal"
+JRNL_REC -down-> SN_OK : "In OSD Journal + Flush"
 JRNL_REC -down-> SN_LOST : "Only in Client Cache"
 
 SINGLE_REC -up-> NORMAL : "Resume on M_e+1"
-SN_OK -up-> NORMAL : "Tokens Released"
-SN_LOST -up-> NORMAL : "Tokens Released"
+
+@enduml
 
 @enduml

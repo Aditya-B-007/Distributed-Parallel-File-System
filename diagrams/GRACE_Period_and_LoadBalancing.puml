@@ -30,8 +30,8 @@ actor "Later Reader" as RC
 ' ---------------------------------------------------------
 ' PHASE 1: OVERLOAD EXCEPTION ON EXTENDING WRITE
 ' ---------------------------------------------------------
-group Phase 1: Overload Exception on File-Extending Write
-  WC -> OSD1 : 1. write(data extending file) -> Target PG_orig
+group Phase 1: Overload Exception on write creating a stripe
+  WC -> OSD1 : 1. write(data creating new stripe) -> Target PG_orig
   note right of OSD1 : Local I/O queue > threshold\nEnters GRACE state
   OSD1 --> WC : 2. Exception: STATUS_GRACE(ttl = T_grace, overloaded_PG = PG_orig)\n[Reads/writes to existing stripes proceed normally]
 end
@@ -40,12 +40,12 @@ end
 ' PHASE 2: PG DIVERSION & JOURNAL RECORDING
 ' ---------------------------------------------------------
 group Phase 2: Diverted PG Selection & Journal Recording
-  note left of WC : Cache GRACE lease for PG_orig\nSelect alternative PG_diverted
-  WC -> OSD2 : 3. write(data, delta, PG_diverted) [Standard Write Flow]
-  OSD2 -> OSD2 : 4. Record PG_diverted in Journal\n& Flush (See Write Diagram)
-  OSD2 -> META : 5. Commit Metadata + {stripe -> PG_diverted}
+  note left of WC : Cache GRACE lease for PG_orig\nSelect alternative PG_diverted where you are not present
+  WC -> OSD2 : 3. write(data, delta, PG_diverted) [Standard Write Flow, here differences]
+  OSD2 -> OSD2 : 4. Record PG_diverted along with others in the journal
+  OSD2 -> META : 5. Forward metadata update + {stripe -> PG_diverted}
   META --> OSD2 : 6. Metadata COMMIT
-  OSD2 --> WC : 7. Write ACK / COMMIT
+  OSD2 --> WC : 7. Write ACK / COMMIT [Only after metadata commit others can always access]
 end
 
 ' ---------------------------------------------------------
@@ -53,7 +53,7 @@ end
 ' ---------------------------------------------------------
 group Phase 3: Subsequent 1-Hop Read via Diverted PG
   RC -> META : 8. open(path)
-  META --> RC : 9. Embedded Metadata (includes {stripe -> PG_diverted})
+  META --> RC : 9. Result includes {stripe -> PG_diverted} exception
   RC -> OSD2 : 10. 1-Hop Read from PG_diverted
   OSD2 --> RC : 11. Stripe Data
 end
