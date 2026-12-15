@@ -244,3 +244,19 @@ Assume a cluster with **8 nodes (`Nodes 0–7`)**, fixed **stripe size = `4 MB`*
 4. **Shrinking the File via `truncate("/exp/run1/data.bin", 6 MB)`**:
    - Client requests a **`BW` lock** on byte range `[6 MB, 10 MB]`.
    - `Node 3` revokes active tokens covering `[6 MB, 10 MB]` (`CANCELING` $\rightarrow$ writers drop tokens and `ACK` without flushing), logs `truncate(6 MB)` in `Node 3`'s Metanode journal, instructs `Node 2` to delete **Stripe 2 (`8–10 MB`)** and `Node 6` to zero-fill bytes `2–4 MB` of **Stripe 1 (`4–8 MB`)**, updates embedded size to `6 MB`, and releases `BW`.
+
+
+
+TODO:
+
+1) Separate stat and truncate
+2) Separate all failure recovery
+3) Missing: mkdir, rmdir, unlink, pfsclose, pfssycn, pfs_opendir (simply returns the full directory to the client), pfs_readdir (local, goto next entry), close removes from memory the read.
+Missing failure for the others:
+stat simply returns a failure if cannot reach all with query. Maybe there is a crash to handle first
+if crash during -> op fail, must resend
+truncate, read what we have there. If questions ask me
+pfs_readdir once read full dir should not fail
+also for close
+pfs_opendir fails if timeout by response arrival (or metanode down, must retry if you want it)
+unlink commited immediately not to lose it. 
