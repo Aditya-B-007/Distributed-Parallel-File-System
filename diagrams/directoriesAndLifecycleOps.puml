@@ -28,39 +28,84 @@ participant "Target Data OSD(s)" as OSD #F0FDF4
 ' ---------------------------------------------------------
 ' 1. DIRECTORY & NAMESPACE MUTATIONS (MKDIR / RMDIR / UNLINK)
 ' ---------------------------------------------------------
-group 1. Namespace Mutations: mkdir(), rmdir(), unlink()
-  CLIENT -> META : mkdir(path) / rmdir(path) / unlink(path)
-  META -> META : Update Directory Object & Embedded Metadata\n(unlink committed immediately to prevent data/namespace loss)
-  alt unlink(path)
-    META -> OSD : Deallocate File Stripes (Async / Immediate Cleanup)
+group 1. Namespace Creation: mkdir()
+  note over Client: Directories are about visibility of files\nwithout known path (sec)
+  CLIENT -> META : mkdir(path)
+  META -> META : Journal directory creation
+  META -> META : Update in cache
+  META -> CLIENT : Commit
+  META -> META : Flush on disk
+  META -> META : Remove journal entry
+end
+
+group 2. Namespace Deletion: rmdir()
+  CLIENT -> META : rmdir(path)
+  META -> OSD_DIR : Check if empty
+  OSD_DIR -> META : Emtpyness status
+  alt is dir empty
+    META -> META : Journal directory deletion
+    META -> META : Update in cache
+    META -> CLIENT : Commit
+    META -> META : Flush on disk
+    META -> META : Remove journal entry
+  else
+    META -> CLIENT: Return -ENOEMPTY
+end
+
+' ---------------------------------------------------------
+' 3. NAMESPACE DELETION: UNLINK
+' ---------------------------------------------------------
+group 3. Namespace Deletion: unlink()
+  CLIENT -> META : unlink(path)
+  META -> META : Write unlink to journal
+  META -> META : Perform unlink in cache
+
+  META -> CLIENT : COMMIT(unlink)
+
+  note over META
+    Even if Metanode crashes now:
+    On startup, replay unlink FIRST,
+    before giving out new handles.
+    Old handles must not see the file again.
+  end note
+
+  META -> META : Commit unlink to disk directory
+  META -> META : Check outstanding handles
+  alt Handles still exist
+    META -> META : Wait for handles to be closed
   end
-  alt Metanode Alive
-    META --> CLIENT : COMMIT / Success
-  else Timeout / Metanode Down
-    META --> CLIENT : Failure (-ETIMEDOUT / -EIO) -> Client Must Retry
-  end
+
+  META -> OSD : Reclaim memory using size as guide
+  OSD -> META : Reclaim complete
+
+  note over META, OSD
+    Unlink is already committed.
+    Reclamation happens only when no
+    outstanding handles can reference the file.
+  end note
+
+  META -> META : Delete unlink from journal
 end
 
 ' ---------------------------------------------------------
 ' 2. DIRECTORY READ FLOW (PFS_OPENDIR / PFS_READDIR)
 ' ---------------------------------------------------------
-group 2. Directory Traversal: pfs_opendir() & pfs_readdir()
-  CLIENT -> META : pfs_opendir(dir_path)
-  alt Metanode Responds Before Timeout
-    META --> CLIENT : Return Full Directory Snapshot to Client Memory
-    note left of CLIENT : pfs_readdir() runs 100% locally in RAM\n(Advances pointer to next entry -> cannot fail)
-  else Timeout / Metanode Down
-    META --> CLIENT : Failure (-ETIMEDOUT / -EIO) -> Client Must Retry
-  end
+group 4. Directory Traversal: pfs_opendir() & pfs_readdir()
+  CLIENT -> META_PARENT : pfs_opendir(dir_path)
+  META_PARENT -> META_PARENT : Check permissions
+  META_PARENT --> CLIENT : Return Directory handle
+  CLIENT -> META : pfs_readdir(handle)
+  META -> CLIENT : returns full directory
+  note left of CLIENT : next readdir reads this listing directly in RAM.\n New entries are not shown
 end
 
 ' ---------------------------------------------------------
 ' 3. FILE SYNC & CLOSE (PFS_SYNC / PFS_CLOSE)
 ' ---------------------------------------------------------
-group 3. Flush & Cleanup: pfs_sync() & pfs_close()
-  CLIENT -> OSD : pfs_sync(fd): Flush Remaining Buffered Writes
+group 5. Flush & Cleanup: pfs_sync() & pfs_close()
+  CLIENT -> OSD : pfs_sync(fd): Ask prio Flush Remaining Buffered Writes
   OSD --> CLIENT : COMMIT(client_write_id)
-  CLIENT -> CLIENT : pfs_close(fd / dir): Free Cached Read/Dir Buffers\n& Release Local Tokens (Local cleanup -> does not fail)
+  CLIENT -> CLIENT : pfs_close(fd / dir): Free Cached Read/Dir Buffers\n& Release Local Tokens (Local cleanup -> does not fail)\n Writes stay where they are till commit.
 end
 
 @enduml
