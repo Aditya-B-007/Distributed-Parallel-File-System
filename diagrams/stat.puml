@@ -39,7 +39,7 @@ group Normal Flow: Timestamp-Bounded stat(path, S_t)
   alt All Queried Writers & OSDs Respond
     WRITER --> META : 5a. Writer Cached (size_w, mtime_w)
     OSD --> META : 6a. OSD Cached/Journaled (size_o, mtime_o)
-    META -> META : 7a. Merge Max (size, mtime) < S_t\n• Standard stat(): dir size=0, mtime=ctime\n• ABI Ext stat(): dir size=sum(files), mtime=max(children)
+    META -> META : 7a. Merge Max (size, mtime) < S_t\n• Standard stat(): dir size=0, mtime=ctime\n• ABI Extstat(folder): dir size=sum(files), mtime=max(children)
     META --> CALLER : 8a. Return Merged Bounded stat()
   else Unreachable Writer/OSD or Timeout (Failure Model)
     META --> CALLER : 5b. Return Error (-EIO / -ETIMEDOUT)\n(Cannot guarantee cutoff < S_t if any target is unreachable)

@@ -24,16 +24,19 @@ state "Truncate Execution" as TRUNC_IN_FLIGHT #EFF6FF {
 }
 
 state "Failure & Recovery Paths" as FAIL_PATHS #FEF9C3 {
-  state "Client or OSD Timeout Before All COMMITs\n• Operation fails (-EIO / -ETIMEDOUT)\n• Client must resend truncate()" as OP_FAIL #FEE2E2
+  state "OSD crashes before journaling\n• Operation Failed\n• Client must resend truncate()" as OP_FAIL #FEE2E2
 
   state "Metanode Crash & Reboot\n• Inspect Metanode journal\n• If TRUNCATE entry present: replay\n  truncate(new_size, mtime, mu_i) to OSDs\n• If unjournaled: op lost, client resends" as META_REC #DCFCE7
+
+  state "Involved OSD unreachable\n• -EIO that still guarantees that if come back up applied in order" as OP_FAIL_PEER
 }
 
 STEP1 -down-> STEP2 : "Journaled on Metanode"
 STEP1 -down-> OP_FAIL : "Crash Before Journal / OSD Timeout"
-STEP2 -down-> OP_FAIL : "Involved OSD Unreachable"
+STEP2 -down-> OP_FAIL_PEER : "Involved OSD Unreachable"
 STEP2 -down-> META_REC : "Metanode Reboots"
 
+OP_FAIL_PEER -up-> [*]: "-EIO with extra parameter indicating guarantee"
 OP_FAIL -up-> [*] : "Client Resends truncate()"
 META_REC -up-> [*] : "All OSDs Commit -> Release BW & Clear Journal"
 

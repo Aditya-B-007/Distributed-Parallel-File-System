@@ -25,7 +25,7 @@ state "Open RPC Timeout / Failure" as OPEN_REQ #EFF6FF {
 state "Failure Classification & Recovery" as FAIL_BRANCHES #FEF9C3 {
   state "Stale Cluster Map (M_e < M_e+1)\n• Peer piggybacks updated map M_e+1\n• Client recomputes CRUSH(parent_dir_id, M_e+1)\n• Retry open() against current Metanode" as STALE_MAP #E0F2FE
 
-  state "Transient Timeout / Metanode Reboot\n• Directory object persisted on OSD_m disk\n• Client retries open(path)\n• Metanode reloads dir & issues signed tokens" as TRANSIENT #DCFCE7
+  state "Transient Timeout / Metanode Reboot\n• Directory object persisted on OSD_m disk\n• Client retries open(path)\n• Metanode reloads dir & issues signed tokens ONLY after having rebuilt token state: query" as TRANSIENT #DCFCE7
 
   state "Permanent Metanode (OSD_m) Crash\n• PG peer monitor reports timeout\n• Paxos commits M_e+1 (OSD_m = DOWN)\n• Single-copy directory object unavailable\n• Return explicit -EIO (surviving dirs unaffected)" as PERM_CRASH #FEE2E2
 }

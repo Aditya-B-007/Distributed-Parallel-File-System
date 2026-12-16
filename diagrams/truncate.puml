@@ -30,10 +30,11 @@ group Normal Flow: Serialized truncate(path, new_size)
   CALLER -> META : 1. Request truncate(path, new_size)
   note right of META : Identify ALL OSDs involved via issued locks.\nMetanode tracks per-OSD sequence numbers (mu_i)\nand coordinates serialization.
 
-  META -> WRITER : 2. Revoke Conflicting Tokens with BW\n(Read, PW, Conflicting Write -> CANCELING)
+  META -> WRITER : 2. Revoke Conflicting Tokens with BW\n(Read, PW, , BW -> NBW + CANCELLING, NBW -> CANCELING)
   note right of WRITER : Special BW-to-write-holes lock is\nnon-revocable (at max downgradable to NBW).\nNo flush is required for cancellation.
 
   META -> META : 3. Append TRUNCATE(new_size, mtime, mu_i) to Journal
+  META --> CALLER : 3.1 ACK to client guarantees order on restart.
   WRITER --> META : 4. Release / Downgrade ACK
 
   META -> OSD : 5. Execute truncate(new_size, mtime, mu_i)
