@@ -326,7 +326,304 @@ In replicated file systems (like standard Ceph), primary and secondary replicas 
 
 ---
 
-## 7. End-to-End Worked Example (A File's Complete Lifecycle)
+## 7. Interface defenitions
+
+### 7.1. Shared Types (used by all components)
+
+#### 7.1.1 Message envelope
+
+Every request starts with `req_hdr`, and every response starts with `resp_hdr`.
+
+| Type | Fields |
+| :--- | :--- |
+| `req_hdr` | `sender_id` (client_id or node_id), `req_id` (unique per sender → safe retries), `epoch` (sender's map epoch), `sent_at` (timestamp), `hmac` (authentication - optional in v1) |
+| `resp_hdr` | `req_id`, `status`, `epoch` (receiver's epoch), `new_map_if_stale` (full `ClusterMap` if `hdr.epoch < epoch`, else empty) |
+| `status` | `OK` · `ENOENT` · `EEXIST` · `EACCES` · `EIO` · `ETIMEDOUT` · `STALE_EPOCH` · `GRACE` · `BAD_TOKEN` · `TOKEN_EXPIRED` |
+
+#### 7.1.2 Cluster map
+
+| Type | Fields |
+| :--- | :--- |
+| `ClusterMap` | `epoch: u64`, `stripe_size: u64`, `pg_count: u32`, `nodes: Map<node_id, NodeEntry= id: node_id`, `host_port: string`, `status: UP \| DOWN`, `weight: u32 >`, `pg_to_node: Map<pg_id, node_id>`, `placement_rule: CrushRule` |
+
+<!--
+| `NodeEntry` | `id: node_id`, `host_port: string`, `status: UP \| DOWN`, `weight: u32` (0 = external client), `pgs: List<pg_id>` |
+-->
+
+#### 7.1.3 Placement functions/ responsibilities
+
+The placement functions need only `ClusterMap`:
+- `metanode_of(dir_id) = pg_to_node[CRUSH(dir_id), cluster_map)]`
+- `osd_of(inode_id, stripe_id) = pg_to_node[CRUSH((inode_id, stripe_id), cluster_map)]`
+<!--
+- `stripe_id = offset / stripe_size`, `offset_in_stripe = offset % stripe_size`
+-->
+
+#### 7.1.4 File metadata, tokens, deltas
+
+| Type | Fields | Notes |
+| :--- | :--- | :--- |
+| `FileAttr` | `inode_id`, `type: FILE \| DIR`, `mode`, `uid`, `gid`, `size`, `mtime`, `ctime` | This is the "stat" in the replies. |
+| `Diverted` | `Map<stripe_id, pg_id>` | GRACE overrides; part of the file's directory entry. |
+| `Token` | `token_id`, `issuer` (metanode node_id), `inode_id`, `dir_id`, `mode: READ \| WRITE`, `stripe_first`, `stripe_last`, `holder` (client_id), `seq` (ordering number, needed by truncate), `expires_at` (lease), `sig` (signed by Metanode) | The OSD checks the token locally without contacting the Metanode. **[TBD: one token per stripe or one per stripe range]** **[TBD: mapping to SeqDLM PR/NBW/BW/PW later]** |
+| `MetaDelta` | `size`, `mtime` | The new size/mtime after a write. The Metanode keeps the `max()`. |
+| `Delegation` | `client_id`, `client_write_id`, `inode_id`, `stripe_id`, `osd_id`, `delta: MetaDelta`, `token_id`, `sig` (signed by client) | Allows the OSD to commit `delta` to the Metanode on the client's behalf. |
+
+---
+
+### 7.2. Client (`libpfs`)
+
+#### 7.2.1 Internal state
+
+**`ClientState`**
+
+| Field | Type | Content |
+| :--- | :--- | :--- |
+| `client_id` | `u64` | Unique per libpfs instance **[TBD: node_id + pid, or assigned via bootstrap]** |
+| `callback_addr` | `host_port` | Where Metanode/OSDs can reach this client (revoke, query_delta, write_committed). |
+| `keys` | `(sk_client, pk: Map<node_id, pubkey>, hmac_key)` | From the bootstrap config. **[TBD: where the HMAC key comes from]** |
+| `cluster_map` | `ClusterMap` (incl. `epoch`) | Replaced whenever a reply carries `new_map_if_stale`. |
+| `open_handles` | `Map<fd, FileHandle>` | |
+| `dir_handles` | `Map<dir_handle, DirSnapshot>` | Only if opendir/readdir is in scope. |
+| `token_cache` | `Map<inode_id, List<CachedToken>>` | |
+| `next_client_write_id` | `u64` | Starts at 1 and only increases. |
+| `write_back_buf` | `Map<client_write_id, WriteBufEntry>` | |
+| `read_cache` | `Map<(inode_id, stripe_id), bytes>` | Only valid while a `READ` token is held. **[TBD: needed in v1?]** |
+| `grace_cache` | `Map<pg_id, expires_at>` | PGs that are overloaded right now. |
+
+**`FileHandle`**
+
+| Field | Type | Content |
+| :--- | :--- | :--- |
+| `fd` | `int` | Local only; never sent over the wire. |
+| `path` | `string` | |
+| `parent_dir_id` | `dir_id` | **[TBD: how a path becomes a dir_id: hash(path) or a walk over the path components]** |
+| `metanode_id` | `node_id` | `metanode_of(parent_dir_id)` at open time. |
+| `inode_id` | `u64` | |
+| `flags` | `int` | `O_RDONLY / O_WRONLY / O_RDWR / O_CREAT / O_TRUNC / O_APPEND` |
+| `pos` | `u64` | Current file offset. |
+| `attr` | `FileAttr` | From the `open` reply; size/mtime are raised by the client's own writes. |
+| `diverted` | `Diverted` | From the `open` reply. |
+| `token_ids` | `List<token_id>` | Tokens obtained through this handle; released on `close`. |
+
+**`CachedToken`** = `Token` + `state: VALID | CANCELING` (on `CANCELING` the client sends no new I/O with this token).
+
+**`WriteBufEntry`**
+
+| Field | Type | Content |
+| :--- | :--- | :--- |
+| `client_write_id` | `u64` | |
+| `inode_id`, `stripe_id`, `offset_in_stripe`, `len` | | Where the bytes belong. |
+| `data` | `bytes` | Kept until `COMMITTED`. |
+| `delta` | `MetaDelta` | Kept until `ACKED`. |
+| `target_osd`, `pg_id` | | `pg_id` is the diverted PG if GRACE was applied. |
+| `token_id` | | |
+| `state` | `BUFFERED → SENT → ACKED → COMMITTED` | `ACKED`: delta may be dropped. `COMMITTED`: data may be dropped and the entry is removed. |
+
+**`DirSnapshot`** = `dir_id`, `entries: List<(name, FileAttr)>`, `cursor`.
+
+#### 7.2.2 Operations: POSIX call → RPCs sent
+
+| POSIX call | Local steps | RPC(s) sent | Returned to app |
+| :--- | :--- | :--- | :--- |
+| `open(path, flags, mode)` | find parent_dir_id; `metanode_of(parent_dir_id)` | `open` → Metanode (§3.2 #1) | new `fd`, or `-errno` |
+| `close(fd)` | wait until every `WriteBufEntry` of this inode is at least `ACKED` **[TBD: or `COMMITTED`, which is sync-on-close]**; drop its tokens from the cache | `release` → Metanode (§3.2 #2) | `0` (local cleanup always succeeds; if release fails, the lease expires) |
+| `truncate(path, len)` | drop own `write_back_buf` entries above `len` once the reply arrives | `truncate` → Metanode (§3.2 #3) | `0` / `-EIO` / `-ETIMEDOUT` |
+| `write(fd, buf, n)` | split by stripe; per piece: `next_client_write_id++`, build `delta`, sign `Delegation`, store `WriteBufEntry(BUFFERED)` | if no `WRITE` token covers the stripe: `get_token` → Metanode (§3.2 #4a); then `write_stripe` → OSD (§4.2 #1) | `n` (after buffering, or after `WRITE_ACK`) **[TBD: return on buffer, or on ACK]** |
+| `read(fd, buf, n)` | serve from `read_cache` if possible | if no `READ` token: `get_token` → Metanode; `read_stripe` → OSD (§4.2 #2) | bytes read |
+| `stat(path)` | merge the reply with own un-ACKed `delta`s (own writes always visible) | `stat` → Metanode (§3.2 #5) | `struct stat` / `-EIO` / `-ETIMEDOUT` |
+| `sync(fd)` | send everything `BUFFERED`, wait until all are `COMMITTED` | `write_stripe` | `0` / `-EIO` |
+
+#### 7.2.3 Operations the client serves (callbacks)
+
+| # | Operation | Caller → Callee | Request | Response | Notes |
+| :-- | :--- | :--- | :--- | :--- | :--- |
+| C1 | `revoke_token` | Metanode → Client | `hdr, token_id, inode_id, action: CANCEL \| DOWNGRADE` | `rhdr, token_id, ACK` | Used by truncate. The client does **not** flush; it marks the token `CANCELING` and drops it. |
+| C2 | `query_delta` | Metanode → Client | `hdr, inode_id, S_t` | `rhdr, inode_id, size, mtime` | Max over own entries with `state < ACKED` and `mtime < S_t`. Used by stat. |
+| C3 | `write_committed` | OSD → Client | `hdr, osd_id, client_write_ids: List<u64>` | none (one-way) | Entries become `COMMITTED` and are freed. |
+| C4 | `write_back` | OSD → Client | `hdr, osd_id, client_write_ids: List<u64>` | `rhdr, found: List<(client_write_id, offset_in_stripe, data)>, missing: List<client_write_id>` | Only used when the OSD restarts after a crash. |
+
+---
+
+### 7.3. Metanode
+
+#### 7.3.1 Internal state
+
+**`MetanodeState`**
+
+| Field | Type | Persistent? | Content |
+| :--- | :--- | :--- | :--- |
+| `node_id` | | yes | |
+| `sk_meta` | key | yes | Signs tokens. |
+| `cluster_map` | `ClusterMap` | (cached) | |
+| `dirs` | `Map<dir_id, DirObject>` | **yes** | The directories this node owns (`metanode_of(dir_id) == node_id`). |
+| `open_files` | `Map<inode_id, OpenFile>` | no (RAM) | Rebuilt after a crash: old tokens expire and clients re-open. |
+| `meta_journal` | `List<TruncateRec>` | **yes** | |
+| `next_inode_seq` | `u64` | yes | `inode_id = (node_id << 48) \| next_inode_seq` **[TBD]** |
+| `next_token_id` | `u64` | no | |
+
+**`DirObject`** = `dir_id`, `parent_dir_id`, `entries: Map<name, DirEntry>`
+
+**`DirEntry`**
+
+| Field | Content |
+| :--- | :--- |
+| `name` | |
+| `attr: FileAttr` | Stored directly in the entry, with no separate inode lookup. For a sub-directory these are the sub-directory's **own** attributes. |
+| `diverted: Diverted` | Files only. |
+| `child_dir_id` | Sub-directories only. |
+
+**`OpenFile`**
+
+| Field | Content |
+| :--- | :--- |
+| `inode_id`, `dir_id` | |
+| `tokens: Map<token_id, (Token, state: GRANTED \| CANCELING, holder_addr)>` | |
+| `writers: Set<(client_id, callback_addr)>` | Clients holding a `WRITE` token; stat asks them. |
+| `involved_osds: Set<node_id>` | Derived from the stripes covered by issued tokens; stat and truncate contact them. |
+| `next_seq: u64` | Ordering number given to each new token. |
+
+**`TruncateRec`** = `inode_id`, `dir_id`, `new_size`, `mtime`, `seq_per_osd: Map<node_id, seq>` (μᵢ), `pending_osds: Set<node_id>`, `requester: client_id`
+
+#### 7.3.2 Operations (Metanode is the callee)
+
+| # | Operation | Caller → Callee | Request | Response / ACK | Notes |
+| :-- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `open` | Client → Metanode | `hdr, parent_dir_id, name, flags, mode, client_id, callback_addr` | `rhdr, inode_id, attr: FileAttr, diverted: Diverted, tokens: List<Token>, lease_expires` | Sketch: "reply token incl. stat". `O_CREAT` creates the `DirEntry` (size 0). Token mode follows `flags`. Errors: `ENOENT`, `EEXIST`, `EACCES`. |
+| 2 | `release` (close) | Client → Metanode | `hdr, inode_id, token_ids: List<token_id>, client_id` | `rhdr, ACK` | Sketch: "close (incl. release)", reply "ack (cache release)". Removes the tokens and removes the client from `writers`. Idempotent. |
+| 3 | `truncate` | Client → Metanode | `hdr, parent_dir_id, name, new_size, client_id` | `rhdr, COMMITTED, attr: FileAttr` (new size, mtime) | Sent only after **all** involved OSDs committed (sequence in §5.3). Error: `EIO` / `ETIMEDOUT`, and the client resends. **[TBD: `truncate.puml` also shows an early ACK after journaling]** |
+| 4a | `get_token` (write/read) | Client → Metanode | `hdr, inode_id, mode: READ \| WRITE, stripe_first, stripe_last, client_id` | `rhdr, token: Token` | Sketch item 4, client side of write. Needed when no cached token covers the stripe. |
+| 4b | `commit_meta` (write) | OSD → Metanode | `hdr, dir_id, inode_id, delta: MetaDelta, diverted_stripe: (stripe_id, pg_id)?, token, delegation` | `rhdr, META_COMMITTED, size, mtime` | Metadata side of write. Checks `token.sig` and `delegation.sig`, then `size = max(size, delta.size)`, `mtime = max(…)`, and writes the diversion into `DirEntry.diverted`. Idempotent. |
+| 5 | `stat` | Client → Metanode | `hdr, parent_dir_id, name, S_t, ext: bool` | `rhdr, attr: FileAttr` | Sketch item 5. Fans out to C2 and §4.2 #3. If any participant fails to answer → `EIO` / `ETIMEDOUT`. `ext=true` on a directory → size = sum of child sizes **[TBD: direct children or the whole subtree]**. |
+
+Not in the sketch yet, listed short **[TBD: in scope?]**:
+`mkdir(hdr, parent_dir_id, name, mode) → {rhdr, dir_id}` ·
+`rmdir(hdr, parent_dir_id, name) → {rhdr, ACK}` ·
+`unlink(hdr, parent_dir_id, name) → {rhdr, ACK}` (then Metanode → OSD `dealloc(inode_id, stripe_ids)`) ·
+`readdir(hdr, dir_id) → {rhdr, entries: List<(name, FileAttr)>}`
+
+---
+
+### 7.4. OSD
+
+#### 7.4.1 Internal state
+
+**`OsdState`**
+
+| Field | Type | Persistent? | Content |
+| :--- | :--- | :--- | :--- |
+| `node_id` | | yes | |
+| `cluster_map` | `ClusterMap` | (cached) | |
+| `stripes` | `Map<(inode_id, stripe_id), StripeObj>` | **yes** | |
+| `page_cache` | `Map<(inode_id, stripe_id, page_no), CachedPage>` | no | `CachedPage = (data, dirty: bool, seq)` |
+| `write_journal` | `Map<(client_id, client_write_id), JournalEntry>` | **yes** | |
+| `pg_load` | `Map<pg_id, (queue_depth, bytes_per_s)>` | no | Used to decide on GRACE. |
+| `grace_threshold`, `grace_ttl` | config | | **[TBD: concrete values / metric]** |
+
+**`StripeObj`**
+
+| Field | Content |
+| :--- | :--- |
+| `inode_id`, `stripe_id`, `dir_id` | `dir_id` → where `commit_meta` goes, also after a reboot. |
+| `length` | Logical end of file inside this stripe. |
+| `page_seq: Map<page_no, seq>` | Highest token `seq` written per page. Truncate uses it to decide whether to zero or leave a hole. |
+| `holes: Bitmap<page_no>` | Holes read as zeros. |
+| `diverted_pg: pg_id?` | Set if the stripe is here because of GRACE. |
+| `data` | On local disk. |
+
+**`JournalEntry`**
+
+| Field | Content |
+| :--- | :--- |
+| `client_id`, `client_write_id` | Key. |
+| `inode_id`, `stripe_id`, `dir_id`, `offset_in_stripe`, `len` | Needed for `write_back` after a reboot. |
+| `delta: MetaDelta` | |
+| `seq` | From the token. |
+| `diverted_pg: pg_id?` | |
+| `token`, `delegation` | Re-sent with `commit_meta`. |
+| `state: CACHED → FLUSHED` | Removed after `META_COMMITTED`. |
+
+#### 7.4.2 Operations (OSD is the callee)
+
+| # | Operation | Caller → Callee | Request | Response / ACK | Notes |
+| :-- | :--- | :--- | :--- | :--- | :--- |
+| 1 | `write_stripe` | Client → OSD | `hdr, inode_id, stripe_id, offset_in_stripe, len, data, client_write_id, delta: MetaDelta, token, delegation, diverted_pg?` | **a)** `rhdr, WRITE_ACK, client_write_id, written_bytes` · **b)** `rhdr, GRACE, overloaded_pg, ttl` · **c)** `rhdr, STALE_EPOCH, new_map` / `BAD_TOKEN` / `EIO` | a) is sent after the page cache is updated and the journal is appended. Later, C3 `write_committed` follows after the flush. b) only for writes that **create** a stripe. If `diverted_pg` is set, a) is sent only after `commit_meta` succeeds. |
+| 2 | `read_stripe` | Client → OSD | `hdr, inode_id, stripe_id, offset_in_stripe, len, token` | `rhdr, data, bytes_read, eof: bool` | Holes → zeros. The stripe's node is `DOWN` → `EIO`. |
+| 3 | `query_delta` | Metanode → OSD | `hdr, inode_id, S_t` | `rhdr, inode_id, size, mtime` | Max over `page_cache` and `write_journal` entries of this inode with `mtime < S_t`. |
+| 4 | `truncate_stripes` | Metanode → OSD | `hdr, inode_id, stripe_ids: List, new_size, mtime, seq` (μᵢ) | `rhdr, COMMITTED, inode_id` | Per stripe: whole stripe ≥ new_size → hole/delete. Boundary stripe → set `length`; on the boundary page, zero the rest if `page_seq > seq`, else mark a hole. Answered only after the change is durable. Idempotent, because the Metanode may replay it. |
+
+Calls the OSD makes itself: `commit_meta` (§3.2 #4b), `write_committed` (C3), `write_back` (C4).
+
+---
+
+### 7.5. Sequences per Operation (what goes in and out)
+
+#### 7.5.1 `open`
+| Step | From → To | Message |
+| :-- | :--- | :--- |
+| 1 | Client → Metanode | `open(hdr, parent_dir_id, name, flags, mode, client_id, callback_addr)` |
+| 2 | Metanode | Look up `DirEntry`, check `mode/uid`, create the entry if `O_CREAT`, issue `Token(s)` and add them to `OpenFile` |
+| 3 | Metanode → Client | `{rhdr, inode_id, attr, diverted, tokens, lease_expires}` |
+| 4 | Client | Create `FileHandle`, put tokens into `token_cache`, return `fd` |
+
+#### 7.5.2 `write` (normal case)
+| Step | From → To | Message |
+| :-- | :--- | :--- |
+| 1 | Client | `WriteBufEntry(client_write_id=k, BUFFERED)`, sign `Delegation` |
+| 2 | Client → OSD | `write_stripe(hdr, inode_id, stripe_id, off, len, data, k, delta, token, delegation)` |
+| 3 | OSD | Check `token` and `delegation`, update `page_cache`, append `JournalEntry(CACHED)` |
+| 4 | OSD → Client | `{rhdr, WRITE_ACK, k, written_bytes}` → client sets `ACKED` and drops `delta` |
+| 5 | OSD | Flush to disk, `JournalEntry.state = FLUSHED` |
+| 6 | OSD → Client | `write_committed(hdr, osd_id, [k])` → client frees `data` |
+| 7 | OSD → Metanode | `commit_meta(hdr, dir_id, inode_id, delta, -, token, delegation)` |
+| 8 | Metanode → OSD | `{rhdr, META_COMMITTED, size, mtime}` → OSD removes the `JournalEntry` |
+
+#### 7.5.3 `write` with GRACE (only when it creates a new stripe)
+| Step | From → To | Message |
+| :-- | :--- | :--- |
+| 1 | Client → OSD_orig | `write_stripe(…)` |
+| 2 | OSD_orig → Client | `{rhdr, GRACE, overloaded_pg, ttl}` → `grace_cache[overloaded_pg] = now + ttl` |
+| 3 | Client → OSD_div | `write_stripe(…, diverted_pg = PG_div)` (PG_div is chosen so it does not land on the overloaded node) **[TBD: exact rule for choosing PG_div]** |
+| 4 | OSD_div → Metanode | `commit_meta(…, diverted_stripe = (stripe_id, PG_div), …)` → `META_COMMITTED` |
+| 5 | OSD_div → Client | `{rhdr, WRITE_ACK, k, written_bytes}` (only now), then `write_committed` after the flush |
+
+#### 7.5.4 `truncate`
+| Step | From → To | Message |
+| :-- | :--- | :--- |
+| 1 | Client → Metanode | `truncate(hdr, parent_dir_id, name, new_size, client_id)` |
+| 2 | Metanode → each conflicting holder | `revoke_token(hdr, token_id, inode_id, CANCEL)` → `{ACK}` (no flush) |
+| 3 | Metanode | Append `TruncateRec(inode_id, new_size, mtime, seq_per_osd, pending_osds)` to `meta_journal` |
+| 4 | Metanode → each involved OSD | `truncate_stripes(hdr, inode_id, stripe_ids, new_size, mtime, seq_i)` → `{COMMITTED}` |
+| 5 | Metanode | All OSDs committed → `DirEntry.attr.size = new_size`, remove `TruncateRec` |
+| 6 | Metanode → Client | `{rhdr, COMMITTED, attr}` |
+
+#### 7.5.5 `stat`
+| Step | From → To | Message |
+| :-- | :--- | :--- |
+| 1 | Client → Metanode | `stat(hdr, parent_dir_id, name, S_t, ext)` |
+| 2 | Metanode → each writer | `query_delta(hdr, inode_id, S_t)` → `{size_w, mtime_w}` |
+| 3 | Metanode → each involved OSD | `query_delta(hdr, inode_id, S_t)` → `{size_o, mtime_o}` |
+| 4 | Metanode | `attr.size = max(stored, size_w…, size_o…)`, same for `mtime`. No token is revoked. |
+| 5 | Metanode → Client | `{rhdr, attr}`, or `EIO` / `ETIMEDOUT` if any participant did not answer |
+| 6 | Client | Merge with own un-ACKed `delta`s |
+
+#### 7.5.6 `close` / release
+| Step | From → To | Message |
+| :-- | :--- | :--- |
+| 1 | Client | Wait until every `WriteBufEntry` of this inode is `ACKED` (metadata is then safe on the OSD) |
+| 2 | Client → Metanode | `release(hdr, inode_id, token_ids, client_id)` |
+| 3 | Metanode → Client | `{rhdr, ACK}` → client drops the `FileHandle` and the tokens |
+
+#### 7.5.7 `read`
+| Step | From → To | Message |
+| :-- | :--- | :--- |
+| 1 | Client | `read_cache` hit with a valid `READ` token → done |
+| 2 | Client → Metanode | (only without a token) `get_token(hdr, inode_id, READ, s_first, s_last, client_id)` → `{token}` |
+| 3 | Client → OSD | `read_stripe(hdr, inode_id, stripe_id, off, len, token)` → `{data, bytes_read, eof}` |
+
+---
+
+## 8. End-to-End Worked Example (A File's Complete Lifecycle)
 
 Assume a cluster with **8 nodes (`Nodes 0–7`)**, fixed **stripe size = `4 MB`**, and current Cluster Map **$M_1$**:
 
