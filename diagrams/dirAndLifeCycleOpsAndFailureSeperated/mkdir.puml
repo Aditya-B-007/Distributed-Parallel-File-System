@@ -1,0 +1,36 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 35
+skinparam ranksep 36
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam participant {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+}
+skinparam sequence {
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+  LifeLineBorderColor #64748B
+  GroupBackgroundColor #F1F5F9
+  GroupBorderColor #475569
+}
+
+actor "Client (pfs.h)" as CLIENT
+participant "Metanode\n(Dir Primary OSD)" as META #EFF6FF
+
+group Namespace Creation: mkdir()
+  note over CLIENT : Directories control visibility of files\nwithout a known path (security)
+  CLIENT -> META : 1. mkdir(path)
+  META -> META : 2. Journal directory creation
+  META -> META : 3. Update directory in cache
+  META --> CLIENT : 4. COMMIT
+  META -> META : 5. Flush to disk
+  META -> META : 6. Remove journal entry
+end
+@enduml

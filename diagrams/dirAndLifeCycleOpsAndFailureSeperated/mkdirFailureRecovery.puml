@@ -1,0 +1,40 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 50
+skinparam ranksep 55
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam state {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+}
+
+[*] -down-> MKDIR_REQ : "mkdir(path) sent to Metanode"
+
+state "mkdir Execution" as MKDIR_REQ #EFF6FF {
+  state "Journal & Cache Update on Metanode" as STEP1
+}
+
+state "Failure & Recovery Paths" as FAIL #FEF9C3 {
+  state "Crash Before Journaling / Timeout\n• Op not persisted\n• Return -ETIMEDOUT / -EIO\n• Client retries mkdir()" as NO_JRNL #FEE2E2
+
+  state "Metanode Crash After Journaling & Reboot\n• Inspect Metanode journal\n• Replay mkdir(path) to disk\n• Clear journal entry" as REPLAY #DCFCE7
+
+  state "Permanent Metanode Crash\n• Paxos commits M_e+1 (OSD_m = DOWN)\n• Return explicit -EIO" as PERM_CRASH #FEE2E2
+}
+
+STEP1 -down-> NO_JRNL : "Unjournaled / RPC Timeout"
+STEP1 -down-> REPLAY : "Journaled Before Crash"
+STEP1 -down-> PERM_CRASH : "OSD_m Marked DOWN"
+
+NO_JRNL -up-> [*] : "Client Retries"
+REPLAY -up-> [*] : "Directory Created on Disk"
+PERM_CRASH -up-> [*] : "Propagate -EIO"
+@enduml

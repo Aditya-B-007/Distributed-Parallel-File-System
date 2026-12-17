@@ -1,0 +1,58 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 35
+skinparam ranksep 36
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam participant {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+}
+skinparam sequence {
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+  LifeLineBorderColor #64748B
+  GroupBackgroundColor #F1F5F9
+  GroupBorderColor #475569
+}
+
+actor "Client (pfs.h)" as CLIENT
+participant "Metanode\n(Dir Primary OSD)" as META #EFF6FF
+participant "Target Data OSD(s)" as OSD #F0FDF4
+
+group Namespace Deletion: unlink()
+  CLIENT -> META : 1. unlink(path)
+  META -> META : 2. Write unlink to journal
+  META -> META : 3. Perform unlink in cache
+  META --> CLIENT : 4. COMMIT(unlink)
+
+  note over META
+    Even if Metanode crashes now:
+    On startup, replay unlink FIRST,
+    before giving out new handles.
+    Old handles must not see the file again.
+  end note
+
+  META -> META : 5. Commit unlink to disk directory
+  META -> META : 6. Check outstanding handles
+  alt Handles still exist
+    META -> META : 7. Wait for handles to be closed
+  end
+
+  META -> OSD : 8. Reclaim memory using size as guide
+  OSD --> META : 9. Reclaim complete
+
+  note over META, OSD
+    Unlink is already committed.
+    Reclamation happens only when no
+    outstanding handles reference the file.
+  end note
+
+  META -> META : 10. Delete unlink from journal
+end
+@enduml

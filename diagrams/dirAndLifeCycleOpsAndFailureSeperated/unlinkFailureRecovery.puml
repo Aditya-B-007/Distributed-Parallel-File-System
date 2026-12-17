@@ -1,0 +1,42 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 150
+skinparam ranksep 155
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam state {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+}
+
+[*] -down-> UNLINK_REQ : "unlink(path) sent to Metanode"
+
+state "unlink Execution" as UNLINK_REQ #EFF6FF {
+  state "Journal & Commit Unlink" as COMMITTED
+  state "Wait for Open Handles -> Reclaim OSD Stripes" as RECLAIM
+}
+
+state "Failure & Recovery Paths" as FAIL #FEF9C3 {
+  state "Crash Before Journaling / Timeout\n• Unlink not committed\n• Return -ETIMEDOUT / -EIO\n• Client retries unlink()" as NO_JRNL #FEE2E2
+
+  state "Metanode Crash After Commit & Reboot\n• Replay unlink FIRST before issuing new handles\n• Old handles must not see file again\n• Commit to disk directory" as REPLAY_FIRST #DCFCE7
+
+  state "OSD Timeout During Stripe Reclamation\n• Namespace unlink remains committed\n• Keep journal entry & retry reclaim later\n  (only after all open handles close)" as RECLAIM_RETRY #E0F2FE
+}
+
+COMMITTED -down-> RECLAIM : "COMMIT(unlink) Sent"
+COMMITTED -down-> NO_JRNL : "Crash Before Journal"
+COMMITTED -down-> REPLAY_FIRST : "Metanode Reboots"
+RECLAIM -down-> RECLAIM_RETRY : "OSD Unreachable / Handles Open"
+
+NO_JRNL -up-> [*] : "Client Retries"
+REPLAY_FIRST -down-> RECLAIM : "Proceed to Reclamation"
+RECLAIM_RETRY -up-> [*] : "Eventual Reclaim + Clear Journal"
+@enduml

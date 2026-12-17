@@ -1,0 +1,32 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 35
+skinparam ranksep 36
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam participant {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+}
+skinparam sequence {
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+  LifeLineBorderColor #64748B
+  GroupBackgroundColor #F1F5F9
+  GroupBorderColor #475569
+}
+
+actor "Client (pfs.h)" as CLIENT
+participant "Target Data OSD(s)" as OSD #F0FDF4
+
+group Flush & Cleanup: pfs_sync() & pfs_close()
+  CLIENT -> OSD : 1. pfs_sync(fd): Flush remaining buffered writes
+  OSD --> CLIENT : 2. COMMIT(client_write_id)
+  CLIENT -> CLIENT : 3. pfs_close(fd / dir): Free cached read/dir buffers\n& release local tokens (local cleanup -> does not fail).\nWrites stay on OSD until committed.
+end
+@enduml

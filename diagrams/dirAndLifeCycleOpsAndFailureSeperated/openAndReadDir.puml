@@ -1,0 +1,36 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 35
+skinparam ranksep 36
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam participant {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+}
+skinparam sequence {
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+  LifeLineBorderColor #64748B
+  GroupBackgroundColor #F1F5F9
+  GroupBorderColor #475569
+}
+
+actor "Client (pfs.h)" as CLIENT
+participant "Parent Metanode" as META_PARENT #EFF6FF
+participant "Target Metanode\n(Dir Primary OSD)" as META #EFF6FF
+
+group Directory Traversal: pfs_opendir() & pfs_readdir()
+  CLIENT -> META_PARENT : 1. pfs_opendir(dir_path)
+  META_PARENT -> META_PARENT : 2. Check permissions
+  META_PARENT --> CLIENT : 3. Return directory handle
+  CLIENT -> META : 4. pfs_readdir(handle)
+  META --> CLIENT : 5. Return full directory snapshot
+  note left of CLIENT : Subsequent readdir() calls read this listing\ndirectly in RAM (new entries are not shown).
+end
+@enduml

@@ -1,0 +1,47 @@
+@startuml
+!theme plain
+skinparam linetype ortho
+skinparam shadowing false
+skinparam roundcorner 6
+skinparam nodesep 150
+skinparam ranksep 155
+skinparam defaultFontName "SansSerif"
+skinparam defaultFontSize 11
+
+skinparam state {
+  BackgroundColor #FFFFFF
+  BorderColor #2B3A4A
+  BorderThickness 1.3
+  ArrowColor #1E293B
+  ArrowThickness 1.3
+}
+
+[*] -down-> RMDIR_REQ : "rmdir(path) sent to Parent Metanode"
+
+state "rmdir Execution" as RMDIR_REQ #EFF6FF {
+  state "Emptiness Check on OSD_DIR" as CHECK
+  state "Journal & Cache Update on Metanode" as JRNL
+}
+
+state "Failure & Recovery Paths" as FAIL #FEF9C3 {
+  state "OSD_DIR Unreachable / Timeout\n• Cannot verify emptiness\n• Return -ETIMEDOUT / -EIO\n• Client retries rmdir()" as DIR_FAIL #FEE2E2
+
+  state "Directory Not Empty\n• Abort deletion\n• Return -ENOEMPTY" as NOT_EMPTY #E0F2FE
+
+  state "Metanode Crash Before Journaling\n• Op lost; client retries rmdir()" as NO_JRNL #FEE2E2
+
+  state "Metanode Crash After Journaling & Reboot\n• Replay rmdir(path) from journal\n• Flush deletion to disk & clear journal" as REPLAY #DCFCE7
+}
+
+CHECK -down-> DIR_FAIL : "OSD_DIR Down / Timeout"
+CHECK -down-> NOT_EMPTY : "Not Empty"
+CHECK -down-> JRNL : "Empty"
+
+JRNL -down-> NO_JRNL : "Crash Before Journal"
+JRNL -down-> REPLAY : "Journaled Before Crash"
+
+DIR_FAIL -up-> [*] : "Client Retries"
+NOT_EMPTY -up-> [*] : "Return -ENOEMPTY"
+NO_JRNL -up-> [*] : "Client Retries"
+REPLAY -up-> [*] : "Directory Removed"
+@enduml
