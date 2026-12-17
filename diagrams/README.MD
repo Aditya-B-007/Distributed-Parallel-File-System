@@ -1,11 +1,1 @@
-![alt text](image.png)
-
-![alt text](image-1.png)
-
-![alt text](image-2.png)
-
-![alt text](image-3.png)
-
-![alt text](image-4.png)
-
-![alt text](image-6.png)
+This folder contains the complete Architecture diagram of the entire operation of the file system.
