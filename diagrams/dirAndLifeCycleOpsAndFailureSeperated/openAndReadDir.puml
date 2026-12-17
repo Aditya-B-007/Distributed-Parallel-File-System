@@ -33,4 +33,10 @@ group Directory Traversal: pfs_opendir() & pfs_readdir()
   META --> CLIENT : 5. Return full directory snapshot
   note left of CLIENT : Subsequent readdir() calls read this listing\ndirectly in RAM (new entries are not shown).
 end
+
+group Handle Cleanup: pfs_closedir()
+  CLIENT -> CLIENT : 6. pfs_closedir(handle)\nLocally invalidate handle
+  note left of CLIENT : Local operation only:\nCannot fail; no remote request required.
+end
+
 @enduml
