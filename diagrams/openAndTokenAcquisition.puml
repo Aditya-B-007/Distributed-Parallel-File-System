@@ -30,7 +30,11 @@ participant "File Metanode\n(Parent Dir OSD)" as META #EFF6FF
 group Phase 1: open(path, flags) & Direct Metadata Resolution
   note left of CLIENT : Compute Metanode locally via\nCRUSH(parent_dir_id, M_e)
   CLIENT -> META : 1. open(path, O_RDWR) [HMAC]
-  META -> META : 2. Verify Permissions & Look Up Entry\n(Embedded Metadata: No Inode Indirection)
+  alt File Creation Requested & File Does Not Exist
+    META -> META : 2. Journal File Creation
+  else
+    META -> META : 2. Verify Permissions & Look Up Entry\n(Embedded Metadata: No Inode Indirection)
+  end
 end
 
 ' ---------------------------------------------------------
@@ -41,5 +45,11 @@ group Phase 2: Signed Per-Stripe Shared Write Token Grant
   META --> CLIENT : 4. Return File Metadata (inode_id, size, mtime,\n   diverted_PGs) + Signed Per-Stripe Tokens
   note left of CLIENT : Cache metadata & signed tokens\n(Knows target OSDs per stripe locally)
 end
+
+group Phase 3: Async Creation Disk Flushing
+  opt File Creation Entry Added
+    META -> META: Flush File Creation on Disk
+    META -> META: Delete Journal Entry
+  end
 
 @enduml
