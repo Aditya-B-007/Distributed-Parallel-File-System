@@ -32,8 +32,7 @@ participant "Target Data OSD(s)\n(Known via Per-Stripe Tokens)" as OSD #F0FDF4
 group Normal Flow: Timestamp-Bounded stat(path, S_t)
   CALLER -> META : 1. stat(path, S_t) [S_t = Approx. Global Cutoff]
   alt Resource Type Is a File
-    META -> WRITER : 2a. Query Cached Deltas (< S_t)
-    META -> OSD : 3a. Query Cached & Journaled Metadata (< S_t)
+    META -> OSD : 3a. Query Journaled Metadata (< S_t)
 
     alt All Queried Writers & OSDs Respond
       WRITER --> META : 4aa. Writer Cached (size_w, mtime_w)
