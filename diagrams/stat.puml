@@ -32,17 +32,17 @@ participant "Target Data OSD(s)\n(Known via Per-Stripe Tokens)" as OSD #F0FDF4
 group Normal Flow: Timestamp-Bounded stat(path, S_t)
   CALLER -> META : 1. stat(path, S_t) [S_t = Approx. Global Cutoff]
   alt Resource Type Is a File
-    META -> OSD : 3a. Query Journaled Metadata (< S_t)
+    META -> OSD : 2a. Query Journaled Metadata (< S_t)
 
     alt All Queried Writers & OSDs Respond
-      WRITER --> META : 4aa. Writer Cached (size_w, mtime_w)
-      OSD --> META : 5aa. OSD Cached/Journaled (size_o, mtime_o)
-      META -> META : 6aa. Merge Max (size, mtime) < S_t
+      WRITER --> META : 3aa. Writer Cached (size_w, mtime_w)
+      OSD --> META : 4aa. OSD Cached/Journaled (size_o, mtime_o)
+      META -> META : 5aa. Merge Max (size, mtime) < S_t
     else Unreachable Writer/OSD or Timeout (Failure Model)
-      META --> CALLER : 4ab. Return Error (-EIO / -ETIMEDOUT)\n(Cannot guarantee cutoff < S_t if any target is unreachable)
+      META --> CALLER : 3ab. Return Error (-EIO / -ETIMEDOUT)\n(Cannot guarantee cutoff < S_t if any target is unreachable)
     end
   else
-    META -> CALLER : dir size=0, mtime=ctime dir
+    META -> CALLER : 6. dir size=0, mtime=ctime dir
   end
   META --> CALLER : 7. Return Merged Bounded stat()
 end
